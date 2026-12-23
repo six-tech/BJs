@@ -1,0 +1,11 @@
+namespace bjs
+
+/// Swappable pure Blood JavaScript execution engine service.
+pub service JsEngine {
+    fn create(cfg: EngineConfig) -> EngineHandle fails { JsDiagnostic }
+    fn destroy(move h: EngineHandle) -> ()
+    fn register_module(h: EngineHandle, specifier: str, source: ModuleSource) -> () fails { JsDiagnostic }
+    fn register_native_module(h: EngineHandle, specifier: str, exports: [NativeExportDesc]) -> () fails { JsDiagnostic }
+    fn eval_module(h: EngineHandle, entry: str, dispatch: (str, str, str) -> Result<str, HostError>) -> str fails { JsDiagnostic }
+    fn eval_expr(h: EngineHandle, wrapper_spec: str, wrapper_src: str, args_json: str, dispatch: (str, str, str) -> Result<str, HostError>) -> str fails { JsDiagnostic }
+}

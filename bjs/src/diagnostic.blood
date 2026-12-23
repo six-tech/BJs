@@ -1,0 +1,51 @@
+namespace bjs
+
+/// Normalized, VM-independent diagnostic categories for JS/TS compilation and execution.
+@derive(Copy, Eq)
+pub enum JsDiagnosticKind {
+    Syntax
+    Semantic
+    TypeStrip
+    Regex
+    FuelExhausted
+    MemoryLimit
+    StackOverflow
+    RuntimeThrow
+    CyclicImport
+    MissingModule
+    CapDenied
+    HostError
+}
+
+/// Normalized diagnostic produced by any JsEngine or TsCompiler implementation.
+pub struct JsDiagnostic {
+    pub kind: JsDiagnosticKind
+    pub message: str
+    pub specifier: Option<str> = .None
+    pub line: Option<u32> = .None
+    pub column: Option<u32> = .None
+    pub stack: Option<str> = .None
+}
+
+/// Constructs a diagnostic with no source location or stack trace.
+pub fn JsDiagnostic.new(kind: JsDiagnosticKind, message: str) -> JsDiagnostic {
+    JsDiagnostic { kind, message: message.clone() }
+}
+
+/// Returns a stable snake_case identifier for a diagnostic category.
+pub fn JsDiagnosticKind.name(kind: JsDiagnosticKind) -> str {
+    match kind {
+        .Syntax => "syntax"
+        .Semantic => "semantic"
+        .TypeStrip => "type_strip"
+        .Regex => "regex"
+        .FuelExhausted => "fuel_exhausted"
+        .MemoryLimit => "memory_limit"
+        .StackOverflow => "stack_overflow"
+        .RuntimeThrow => "runtime_throw"
+        .CyclicImport => "cyclic_import"
+        .MissingModule => "missing_module"
+        .CapDenied => "cap_denied"
+        .HostError => "host_error"
+    }
+}

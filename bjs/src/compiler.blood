@@ -1,0 +1,9 @@
+namespace bjs
+
+/// Swappable pure Blood JavaScript/TypeScript parser, validator, and transpiler service.
+pub service TsCompiler {
+    fn check_expression(source: str, lang: SourceLang) -> () fails { JsDiagnostic }
+    fn compile_module(source: str, lang: SourceLang, options: CompileOptions) -> CompiledOutput fails { JsDiagnostic }
+    fn is_valid_identifier(name: str) -> bool
+    fn validate_dts(source: str) -> () fails { JsDiagnostic }
+}

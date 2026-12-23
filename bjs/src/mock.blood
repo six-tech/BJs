@@ -1,0 +1,133 @@
+namespace bjs
+
+/// Pure mock JsEngine layer for contract testing without any native VM.
+pub layer JsEngine.Mock: JsEngine {
+    fn create(cfg: EngineConfig) -> EngineHandle fails { JsDiagnostic } {
+        if cfg.memory_limit == 0 {
+            fail JsDiagnostic.new(.MemoryLimit, "memory limit must be positive")
+        }
+        if cfg.stack_limit == 0 {
+            fail JsDiagnostic.new(.StackOverflow, "stack limit must be positive")
+        }
+        if cfg.step_budget == 0 {
+            fail JsDiagnostic.new(.FuelExhausted, "step budget must be positive")
+        }
+        EngineHandle.new(1)
+    }
+
+    fn destroy(move h: EngineHandle) -> () {
+        let _id: u64 = h.into_id()
+    }
+
+    fn register_module(h: EngineHandle, specifier: str, source: ModuleSource) -> () fails { JsDiagnostic } {
+        let _id: u64 = h.id()
+        if specifier.is_empty() {
+            fail JsDiagnostic.new(.MissingModule, "module specifier must not be empty")
+        }
+        if source.code.is_empty() {
+            fail JsDiagnostic {
+                kind: .Syntax
+                message: "module source must not be empty"
+                specifier: .Some(specifier.clone())
+            }
+        }
+    }
+
+    fn register_native_module(h: EngineHandle, specifier: str, exports: [NativeExportDesc]) -> () fails { JsDiagnostic } {
+        let _id: u64 = h.id()
+        if specifier.is_empty() {
+            fail JsDiagnostic.new(.MissingModule, "native module specifier must not be empty")
+        }
+        for exp in exports {
+            if exp.name.is_empty() {
+                fail JsDiagnostic {
+                    kind: .Semantic
+                    message: "native export name must not be empty"
+                    specifier: .Some(specifier.clone())
+                }
+            }
+        }
+    }
+
+    fn eval_module(h: EngineHandle, entry: str, dispatch: (str, str, str) -> Result<str, HostError>) -> str fails { JsDiagnostic } {
+        let _id: u64 = h.id()
+        if entry.is_empty() {
+            fail JsDiagnostic.new(.MissingModule, "entry specifier must not be empty")
+        }
+        match dispatch(entry, "default", "[]") {
+            .Ok(val) => val
+            .Err(err) => fail JsDiagnostic {
+                kind: .HostError
+                message: err.message
+                specifier: .Some(entry.clone())
+            }
+        }
+    }
+
+    fn eval_expr(h: EngineHandle, wrapper_spec: str, wrapper_src: str, args_json: str, dispatch: (str, str, str) -> Result<str, HostError>) -> str fails { JsDiagnostic } {
+        let _id: u64 = h.id()
+        if wrapper_src.is_empty() {
+            fail JsDiagnostic {
+                kind: .Syntax
+                message: "expression wrapper source must not be empty"
+                specifier: .Some(wrapper_spec.clone())
+            }
+        }
+        match dispatch(wrapper_spec, "expr", args_json) {
+            .Ok(val) => val
+            .Err(err) => fail JsDiagnostic {
+                kind: .HostError
+                message: err.message
+                specifier: .Some(wrapper_spec.clone())
+            }
+        }
+    }
+}
+
+priv fn is_ascii_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ascii_ident_part(b: u8) -> bool {
+    is_ascii_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+/// Pure mock TsCompiler layer for contract testing without OXC.
+pub layer TsCompiler.Mock: TsCompiler {
+    fn check_expression(source: str, lang: SourceLang) -> () fails { JsDiagnostic } {
+        let _lang = lang
+        if source.trim().is_empty() {
+            fail JsDiagnostic.new(.Syntax, "expression must not be empty")
+        }
+    }
+
+    fn compile_module(source: str, lang: SourceLang, options: CompileOptions) -> CompiledOutput fails { JsDiagnostic } {
+        let _lang = lang
+        let _opts = options
+        if source.trim().is_empty() {
+            fail JsDiagnostic.new(.Syntax, "module source must not be empty")
+        }
+        CompiledOutput.new(source)
+    }
+
+    fn is_valid_identifier(name: str) -> bool {
+        if name.is_empty() {
+            return false
+        }
+        if !is_ascii_ident_start(name.byte(0)) {
+            return false
+        }
+        for i in 1..name.len() {
+            if !is_ascii_ident_part(name.byte(i)) {
+                return false
+            }
+        }
+        true
+    }
+
+    fn validate_dts(source: str) -> () fails { JsDiagnostic } {
+        if source.trim().is_empty() {
+            fail JsDiagnostic.new(.TypeStrip, "declaration file must not be empty")
+        }
+    }
+}

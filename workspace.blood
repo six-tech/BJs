@@ -1,0 +1,3 @@
+Workspace {
+    members: ["bjs", "bquickjs", "boxc"]
+}

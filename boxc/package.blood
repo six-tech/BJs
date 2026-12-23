@@ -1,0 +1,10 @@
+/// OXC Rust cdylib backend implementing bjs.TsCompiler.
+Package {
+    name: "boxc"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bjs" }
+    ]
+}

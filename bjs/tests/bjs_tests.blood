@@ -1,0 +1,86 @@
+namespace bjs.tests
+
+test "bjs mock JsEngine lifecycle and host dispatch" {
+    provide { bjs.JsEngine.Mock } {
+        let h = bjs.JsEngine.create(bjs.EngineConfig {})?
+        defer bjs.JsEngine.destroy(move h)
+
+        let exports = [bjs.NativeExportDesc.new("echo", .Some(1))]
+        bjs.JsEngine.register_module(h, "mod:a", bjs.ModuleSource.typescript("export const x: number = 1"))?
+        bjs.JsEngine.register_native_module(h, "native:echo", exports)?
+
+        let out = bjs.JsEngine.eval_expr(h, "expr:0", "export default (x) => x", "[42]") { spec, name, args =>
+            .Ok("$spec|$name|$args")
+        }?
+        assert out == "expr:0|expr|[42]"
+
+        let mod_out = bjs.JsEngine.eval_module(h, "mod:a") { spec, name, args =>
+            .Ok("$spec:$name:$args")
+        }?
+        assert mod_out == "mod:a:default:[]"
+    }
+}
+
+test "bjs mock JsEngine maps HostError and invalid config to JsDiagnostic" {
+    provide { bjs.JsEngine.Mock } {
+        let bad_cfg = try {
+            let h = bjs.JsEngine.create(bjs.EngineConfig { memory_limit: 0 })?
+            bjs.JsEngine.destroy(move h)
+            bjs.JsDiagnosticKind.Syntax
+        } catch {
+            bjs.JsDiagnostic { kind, .. } => kind
+        }
+        assert bad_cfg == .MemoryLimit
+
+        let h = bjs.JsEngine.create(bjs.EngineConfig {})?
+        defer bjs.JsEngine.destroy(move h)
+
+        let host_err = try {
+            let _ = bjs.JsEngine.eval_expr(h, "expr:1", "1", "[]") { _s, _n, _a =>
+                .Err(bjs.HostError { message: "boom" })
+            }?
+            bjs.JsDiagnosticKind.Syntax
+        } catch {
+            bjs.JsDiagnostic { kind, message, .. } => {
+                assert message == "boom"
+                kind
+            }
+        }
+        assert host_err == .HostError
+    }
+}
+
+test "bjs mock TsCompiler contract" {
+    provide { bjs.TsCompiler.Mock } {
+        bjs.TsCompiler.check_expression("1 + 2", .JavaScript)?
+        let out = bjs.TsCompiler.compile_module("export const n: number = 7", .TypeScript, bjs.CompileOptions { source_map: true })?
+        assert out.code == "export const n: number = 7"
+        assert bjs.TsCompiler.is_valid_identifier("token_1")
+        assert !bjs.TsCompiler.is_valid_identifier("1bad")
+        assert !bjs.TsCompiler.is_valid_identifier("")
+        bjs.TsCompiler.validate_dts("export declare const n: number")?
+
+        let err_kind = try {
+            bjs.TsCompiler.check_expression("   ", .TypeScript)?
+            bjs.JsDiagnosticKind.HostError
+        } catch {
+            bjs.JsDiagnostic { kind, .. } => kind
+        }
+        assert err_kind == .Syntax
+    }
+}
+
+test "bjs diagnostic kind names stay stable" {
+    assert bjs.JsDiagnosticKind.name(.Syntax) == "syntax"
+    assert bjs.JsDiagnosticKind.name(.Semantic) == "semantic"
+    assert bjs.JsDiagnosticKind.name(.TypeStrip) == "type_strip"
+    assert bjs.JsDiagnosticKind.name(.Regex) == "regex"
+    assert bjs.JsDiagnosticKind.name(.FuelExhausted) == "fuel_exhausted"
+    assert bjs.JsDiagnosticKind.name(.MemoryLimit) == "memory_limit"
+    assert bjs.JsDiagnosticKind.name(.StackOverflow) == "stack_overflow"
+    assert bjs.JsDiagnosticKind.name(.RuntimeThrow) == "runtime_throw"
+    assert bjs.JsDiagnosticKind.name(.CyclicImport) == "cyclic_import"
+    assert bjs.JsDiagnosticKind.name(.MissingModule) == "missing_module"
+    assert bjs.JsDiagnosticKind.name(.CapDenied) == "cap_denied"
+    assert bjs.JsDiagnosticKind.name(.HostError) == "host_error"
+}

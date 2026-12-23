@@ -1,0 +1,10 @@
+/// QuickJS-NG C23 FFI backend implementing bjs.JsEngine.
+Package {
+    name: "bquickjs"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bjs" }
+    ]
+}

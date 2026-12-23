@@ -1,0 +1,7 @@
+/// Pure Blood JS/TS engine and compiler service contracts.
+Package {
+    name: "bjs"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+}

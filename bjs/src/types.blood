@@ -1,0 +1,109 @@
+namespace bjs
+
+/// Resource limits and hardening flags for creating a JS engine instance.
+@derive(Copy, Eq)
+pub struct EngineConfig {
+    pub memory_limit: u64 = 16_777_216
+    pub stack_limit: u64 = 524_288
+    pub step_budget: u64 = 1_000_000
+    pub harden: bool = true
+}
+
+/// Opaque, must-consume handle identifying an engine instance owned by a JsEngine layer.
+pub linear struct EngineHandle {
+    pub id: u64
+}
+
+/// Wraps a backend-assigned numeric handle identifier.
+pub fn EngineHandle.new(id: u64) -> EngineHandle {
+    EngineHandle { id }
+}
+
+/// Reads the backend-assigned handle identifier without consuming the handle.
+pub fn EngineHandle.id(h: EngineHandle) -> u64 {
+    h.id
+}
+
+/// Consumes the handle and returns its backend-assigned identifier.
+pub fn EngineHandle.into_id(move h: EngineHandle) -> u64 {
+    let EngineHandle { id } = h
+    id
+}
+
+/// Source language of a module or expression.
+@derive(Copy, Eq)
+pub enum SourceLang {
+    JavaScript
+    TypeScript
+}
+
+/// Source text and language of an ES module registered with a JsEngine.
+pub struct ModuleSource {
+    pub lang: SourceLang
+    pub code: str
+}
+
+/// Constructs a JavaScript module source descriptor.
+pub fn ModuleSource.javascript(code: str) -> ModuleSource {
+    ModuleSource { lang: .JavaScript, code: code.clone() }
+}
+
+/// Constructs a TypeScript module source descriptor.
+pub fn ModuleSource.typescript(code: str) -> ModuleSource {
+    ModuleSource { lang: .TypeScript, code: code.clone() }
+}
+
+/// Export metadata for a host-provided native JS module.
+pub struct NativeExportDesc {
+    pub name: str
+    pub arity: Option<u32> = .None
+}
+
+/// Constructs a native export descriptor with optional fixed argument count.
+pub fn NativeExportDesc.new(name: str, arity: Option<u32> = .None) -> NativeExportDesc {
+    NativeExportDesc { name: name.clone(), arity }
+}
+
+/// Error returned by a host callback invoked from JS via JsEngine dispatch.
+pub struct HostError {
+    pub message: str
+}
+
+/// Options controlling TsCompiler module compilation.
+pub struct CompileOptions {
+    pub source_map: bool = false
+    pub instrument_stack_checks: bool = false
+    pub freeze_specifier: Option<str> = .None
+}
+
+/// One 0-based source-map segment mapping generated coordinates back to authored coordinates.
+@derive(Copy, Eq)
+pub struct SourceMapping {
+    pub gen_line: u32
+    pub gen_col: u32
+    pub src_line: u32
+    pub src_col: u32
+}
+
+/// One instrumentation span inserted into generated JavaScript (0-based line/col, char len).
+@derive(Copy, Eq)
+pub struct TextInsertion {
+    pub line: u32
+    pub col: u32
+    pub len: u32
+}
+
+/// VM-independent output produced by TsCompiler.compile_module.
+pub struct CompiledOutput {
+    pub code: str
+    pub imports: Vec<str> = []
+    pub top_level: Vec<str> = []
+    pub root_names: Vec<str> = []
+    pub insertions: Vec<TextInsertion> = []
+    pub mappings: Vec<SourceMapping> = []
+}
+
+/// Constructs a CompiledOutput containing only generated code.
+pub fn CompiledOutput.new(code: str) -> CompiledOutput {
+    CompiledOutput { code: code.clone() }
+}
