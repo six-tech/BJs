@@ -27,8 +27,20 @@ extern "C" {
 #define BQS_DIAG_CAP_DENIED      10
 #define BQS_DIAG_HOST_ERROR      11
 
+#ifdef _WIN32
+  #ifdef BQS_BUILD_DLL
+    #define BQS_EXPORT __declspec(dllexport)
+  #else
+    #define BQS_EXPORT
+  #endif
+#elif defined(__GNUC__) || defined(__clang__)
+  #define BQS_EXPORT __attribute__((visibility("default")))
+#else
+  #define BQS_EXPORT
+#endif
+
 /* Lifecycle */
-uint64_t bqs_create(
+BQS_EXPORT uint64_t bqs_create(
     uint64_t memory_limit,
     uint64_t stack_limit,
     uint64_t step_budget,
@@ -38,10 +50,10 @@ uint64_t bqs_create(
     size_t *out_err_len,
     int32_t *out_err_kind);
 
-void bqs_destroy(uint64_t handle);
+BQS_EXPORT void bqs_destroy(uint64_t handle);
 
 /* Module registration */
-int32_t bqs_register_module(
+BQS_EXPORT int32_t bqs_register_module(
     uint64_t handle,
     const uint8_t *spec,
     size_t spec_len,
@@ -53,7 +65,7 @@ int32_t bqs_register_module(
     size_t *out_err_len,
     int32_t *out_err_kind);
 
-int32_t bqs_register_native_module(
+BQS_EXPORT int32_t bqs_register_native_module(
     uint64_t handle,
     const uint8_t *spec,
     size_t spec_len,
@@ -65,12 +77,12 @@ int32_t bqs_register_native_module(
     int32_t *out_err_kind);
 
 /* Evaluation trampoline (same-thread fiber on Windows, ping-pong pthread on POSIX). */
-int32_t bqs_eval_module_begin(
+BQS_EXPORT int32_t bqs_eval_module_begin(
     uint64_t handle,
     const uint8_t *entry,
     size_t entry_len);
 
-int32_t bqs_eval_expr_begin(
+BQS_EXPORT int32_t bqs_eval_expr_begin(
     uint64_t handle,
     const uint8_t *spec,
     size_t spec_len,
@@ -79,22 +91,22 @@ int32_t bqs_eval_expr_begin(
     const uint8_t *args_json,
     size_t args_len);
 
-int32_t bqs_eval_resume(
+BQS_EXPORT int32_t bqs_eval_resume(
     uint64_t handle,
     int32_t ok,
     const uint8_t *payload,
     size_t payload_len);
 
 /* Result extraction */
-size_t bqs_result_len(uint64_t handle);
-size_t bqs_result_copy(uint64_t handle, uint8_t *dst, size_t cap);
+BQS_EXPORT size_t bqs_result_len(uint64_t handle);
+BQS_EXPORT size_t bqs_result_copy(uint64_t handle, uint8_t *dst, size_t cap);
 
 /* Pending native dispatch request extraction: field 0=module, 1=export, 2=args_json. */
-size_t bqs_req_len(uint64_t handle, int32_t field);
-size_t bqs_req_copy(uint64_t handle, int32_t field, uint8_t *dst, size_t cap);
+BQS_EXPORT size_t bqs_req_len(uint64_t handle, int32_t field);
+BQS_EXPORT size_t bqs_req_copy(uint64_t handle, int32_t field, uint8_t *dst, size_t cap);
 
 /* Structured diagnostic extraction: field 0=message, 1=specifier, 2=stack. */
-int32_t bqs_diag_meta(
+BQS_EXPORT int32_t bqs_diag_meta(
     uint64_t handle,
     int32_t *out_kind,
     int32_t *out_has_line,
@@ -102,8 +114,8 @@ int32_t bqs_diag_meta(
     int32_t *out_has_col,
     uint32_t *out_col);
 
-size_t bqs_diag_len(uint64_t handle, int32_t field);
-size_t bqs_diag_copy(uint64_t handle, int32_t field, uint8_t *dst, size_t cap);
+BQS_EXPORT size_t bqs_diag_len(uint64_t handle, int32_t field);
+BQS_EXPORT size_t bqs_diag_copy(uint64_t handle, int32_t field, uint8_t *dst, size_t cap);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,318 @@
+name: Release
+
+# Builds and publishes prebuilt SHA-256-verified BJs native C-ABI artifacts:
+#   - boxc_native  (.so / .dylib / .dll+.dll.lib, plus .a staticlib for desktop & iOS)
+#   - bquickjs_shim (.so / .dylib / .dll+.lib, plus .a staticlib for desktop & iOS, + header)
+# Targets: linux-x86_64, macos-arm64, windows-x86_64, ios-arm64, ios-sim-arm64, android-arm64.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to release (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - id: resolve
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::Invalid tag '$TAG' (expected vX.Y.Z)"; exit 1 ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  build-unix:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            so_ext: so
+          - target: macos-arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            so_ext: dylib
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Ensure Clang 16+ (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Build boxc_native & bquickjs_shim (${{ matrix.target }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --target "${{ matrix.rust_target }}" --manifest-path boxc/native/Cargo.toml
+
+          mkdir -p stage/boxc stage/bquickjs
+          cp "boxc/native/target/${{ matrix.rust_target }}/release/libboxc_native.${{ matrix.so_ext }}" stage/boxc/
+          cp "boxc/native/target/${{ matrix.rust_target }}/release/libboxc_native.a" stage/boxc/
+
+          CFLAGS="-O3 -fPIC -D_GNU_SOURCE -Ibquickjs/c -Ibquickjs/c/vendor"
+          SOURCES="bquickjs/c/bquickjs_shim.c bquickjs/c/vendor/quickjs.c bquickjs/c/vendor/dtoa.c bquickjs/c/vendor/libregexp.c bquickjs/c/vendor/libunicode.c"
+          mkdir -p obj
+          for src in $SOURCES; do
+            clang $CFLAGS -c "$src" -o "obj/$(basename "$src" .c).o"
+          done
+          ar rcs stage/bquickjs/libbquickjs_shim.a obj/*.o
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            clang -shared -o stage/bquickjs/libbquickjs_shim.so obj/*.o -lm -lpthread
+          else
+            clang -dynamiclib -install_name "@rpath/libbquickjs_shim.dylib" -o stage/bquickjs/libbquickjs_shim.dylib obj/*.o -lm -lpthread
+          fi
+          cp bquickjs/c/bquickjs_shim.h stage/bquickjs/
+
+          ARCHIVE="bjs-native-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          tar -czf "${ARCHIVE}" -C stage boxc bquickjs
+          echo "archive=${ARCHIVE}" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bjs-${{ matrix.target }}
+          path: ${{ env.archive }}
+
+  build-windows:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build boxc_native & bquickjs_shim (windows-x86_64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --target x86_64-pc-windows-msvc --manifest-path boxc/native/Cargo.toml
+
+          New-Item -ItemType Directory -Force -Path stage/boxc, stage/bquickjs, obj | Out-Null
+          Copy-Item "boxc/native/target/x86_64-pc-windows-msvc/release/boxc_native.dll" stage/boxc/
+          Copy-Item "boxc/native/target/x86_64-pc-windows-msvc/release/boxc_native.dll.lib" stage/boxc/
+          Copy-Item "boxc/native/target/x86_64-pc-windows-msvc/release/boxc_native.lib" stage/boxc/
+
+          $clang = (Get-Command clang -ErrorAction SilentlyContinue)?.Source
+          if (-not $clang) { $clang = "C:\Program Files\LLVM\bin\clang.exe" }
+          $srcs = @(
+            "bquickjs/c/bquickjs_shim.c",
+            "bquickjs/c/vendor/quickjs.c",
+            "bquickjs/c/vendor/dtoa.c",
+            "bquickjs/c/vendor/libregexp.c",
+            "bquickjs/c/vendor/libunicode.c"
+          )
+          $objs = @()
+          foreach ($s in $srcs) {
+            $o = "obj/" + [IO.Path]::GetFileNameWithoutExtension($s) + ".obj"
+            & $clang -O3 -DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS -DBQS_BUILD_DLL -Ibquickjs/c -Ibquickjs/c/vendor -c $s -o $o
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $objs += $o
+          }
+          & $clang -shared -o stage/bquickjs/bquickjs_shim.dll -Wl,/implib:stage/bquickjs/bquickjs_shim.dll.lib @objs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $staticObjs = @()
+          foreach ($s in $srcs) {
+            $o = "obj/" + [IO.Path]::GetFileNameWithoutExtension($s) + ".static.obj"
+            & $clang -O3 -DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS -Ibquickjs/c -Ibquickjs/c/vendor -c $s -o $o
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $staticObjs += $o
+          }
+          $ar = (Get-Command llvm-ar -ErrorAction SilentlyContinue)?.Source
+          if (-not $ar) { $ar = "C:\Program Files\LLVM\bin\llvm-ar.exe" }
+          & $ar rcs stage/bquickjs/bquickjs_shim.lib @staticObjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item bquickjs/c/bquickjs_shim.h stage/bquickjs/
+
+          $archive = "bjs-native-${{ needs.meta.outputs.tag }}-windows-x86_64.zip"
+          Compress-Archive -Path stage/boxc, stage/bquickjs -DestinationPath $archive -Force
+          "archive=$archive" >> $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bjs-windows-x86_64
+          path: ${{ env.archive }}
+
+  build-ios:
+    needs: meta
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: ios-arm64
+            rust_target: aarch64-apple-ios
+            sdk: iphoneos
+            min_flag: -mios-version-min=15.0
+          - target: ios-sim-arm64
+            rust_target: aarch64-apple-ios-sim
+            sdk: iphonesimulator
+            min_flag: -mios-simulator-version-min=15.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Build staticlibs for ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --target "${{ matrix.rust_target }}" --manifest-path boxc/native/Cargo.toml
+
+          mkdir -p stage/boxc stage/bquickjs obj
+          cp "boxc/native/target/${{ matrix.rust_target }}/release/libboxc_native.a" stage/boxc/
+
+          SDK_PATH="$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)"
+          CC="$(xcrun --sdk ${{ matrix.sdk }} --find clang)"
+          CFLAGS="-O3 -arch arm64 -isysroot ${SDK_PATH} ${{ matrix.min_flag }} -D_GNU_SOURCE -Ibquickjs/c -Ibquickjs/c/vendor"
+          SOURCES="bquickjs/c/bquickjs_shim.c bquickjs/c/vendor/quickjs.c bquickjs/c/vendor/dtoa.c bquickjs/c/vendor/libregexp.c bquickjs/c/vendor/libunicode.c"
+          for src in $SOURCES; do
+            "$CC" $CFLAGS -c "$src" -o "obj/$(basename "$src" .c).o"
+          done
+          ar rcs stage/bquickjs/libbquickjs_shim.a obj/*.o
+          cp bquickjs/c/bquickjs_shim.h stage/bquickjs/
+
+          ARCHIVE="bjs-native-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          tar -czf "${ARCHIVE}" -C stage boxc bquickjs
+          echo "archive=${ARCHIVE}" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bjs-${{ matrix.target }}
+          path: ${{ env.archive }}
+
+  build-android:
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Build Android arm64 shared libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "::error::Android NDK not found on runner"
+            exit 1
+          fi
+          BIN="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API=24
+          CC="${BIN}/aarch64-linux-android${API}-clang"
+          AR="${BIN}/llvm-ar"
+
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CC}"
+          export CC_aarch64_linux_android="${CC}"
+          export AR_aarch64_linux_android="${AR}"
+          cargo build --release --target aarch64-linux-android --manifest-path boxc/native/Cargo.toml
+
+          mkdir -p stage/boxc stage/bquickjs obj
+          cp boxc/native/target/aarch64-linux-android/release/libboxc_native.so stage/boxc/
+
+          CFLAGS="-O3 -fPIC -D_GNU_SOURCE -Ibquickjs/c -Ibquickjs/c/vendor"
+          SOURCES="bquickjs/c/bquickjs_shim.c bquickjs/c/vendor/quickjs.c bquickjs/c/vendor/dtoa.c bquickjs/c/vendor/libregexp.c bquickjs/c/vendor/libunicode.c"
+          for src in $SOURCES; do
+            "$CC" $CFLAGS -c "$src" -o "obj/$(basename "$src" .c).o"
+          done
+          "$CC" -shared -o stage/bquickjs/libbquickjs_shim.so obj/*.o -lm
+          "$AR" rcs stage/bquickjs/libbquickjs_shim.a obj/*.o
+          cp bquickjs/c/bquickjs_shim.h stage/bquickjs/
+
+          ARCHIVE="bjs-native-${{ needs.meta.outputs.tag }}-android-arm64.tar.gz"
+          tar -czf "${ARCHIVE}" -C stage boxc bquickjs
+          echo "archive=${ARCHIVE}" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bjs-android-arm64
+          path: ${{ env.archive }}
+
+  publish:
+    needs: [meta, build-unix, build-windows, build-ios, build-android]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.meta.outputs.tag }}"
+          (cd dist && sha256sum bjs-native-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+          cat > dist/release-notes.md <<EOF
+          ## Prebuilt C-ABI native artifacts (\`${TAG}\`)
+
+          SHA-256-verified prebuilt binaries for \`boxc_native\` (OXC \`0.153.0\`) and
+          \`bquickjs_shim\` (QuickJS-NG \`v0.18.0\`, zero CMake):
+
+          | Target | \`boxc_native\` | \`bquickjs_shim\` |
+          | --- | --- | --- |
+          | \`linux-x86_64\` | \`.so\`, \`.a\` | \`.so\`, \`.a\`, \`.h\` |
+          | \`macos-arm64\` | \`.dylib\`, \`.a\` | \`.dylib\`, \`.a\`, \`.h\` |
+          | \`windows-x86_64\` | \`.dll\`, \`.dll.lib\`, \`.lib\` | \`.dll\`, \`.dll.lib\`, \`.lib\`, \`.h\` |
+          | \`ios-arm64\` / \`ios-sim-arm64\` | \`.a\` (staticlib) | \`.a\` (staticlib), \`.h\` |
+          | \`android-arm64\` | \`.so\` | \`.so\`, \`.a\`, \`.h\` |
+
+          Fetch locally with \`./scripts/fetch-native.sh ${TAG}\` (Linux/macOS) or
+          \`.\scripts\fetch-native.ps1 -Tag ${TAG}\` (Windows).
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/bjs-native-* dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/bjs-native-* dist/SHA256SUMS.txt \
+              --title "BJs ${TAG}" \
+              --notes-file dist/release-notes.md \
+              --generate-notes
+          fi

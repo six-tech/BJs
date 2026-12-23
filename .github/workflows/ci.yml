@@ -6,6 +6,16 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
 jobs:
   verify:
     strategy:
@@ -13,44 +23,69 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
-    env:
-      BLOOD_VERSION: "0.0.19"
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Clang 16+ (Linux)
+      - name: Ensure Clang 16+ (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          clang --version
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ env.BLOOD_VERSION }}
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: bash
         run: |
           set -euo pipefail
-          case "$(uname -sm)" in
-            "Darwin arm64") host=macos-arm64 ;;
-            "Linux x86_64") host=linux-x86_64 ;;
-            "Linux aarch64") host=linux-arm64 ;;
-            *) echo "Unsupported runner: $(uname -sm)" >&2; exit 1 ;;
-          esac
-          archive="blood-${BLOOD_VERSION}-${host}.tar.gz"
-          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
-          tmp="$(mktemp -d)"
-          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
-          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
-          (cd "${tmp}" && grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256 && (sha256sum -c archive.sha256 || shasum -a 256 -c archive.sha256))
-          mkdir -p "${HOME}/.local/blood"
-          tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/blood"
+          if [ "${{ steps.blood-cache.outputs.cache-hit }}" != "true" ]; then
+            case "$(uname -sm)" in
+              "Darwin arm64") host=macos-arm64 ;;
+              "Linux x86_64") host=linux-x86_64 ;;
+              "Linux aarch64") host=linux-arm64 ;;
+              *) echo "Unsupported runner: $(uname -sm)" >&2; exit 1 ;;
+            esac
+            archive="blood-${BLOOD_VERSION}-${host}.tar.gz"
+            base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+            curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+            (cd "${tmp}" && grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256 && (sha256sum -c archive.sha256 || shasum -a 256 -c archive.sha256))
+            mkdir -p "${HOME}/.local/blood"
+            tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/blood"
+          fi
           echo "${HOME}/.local/blood" >> "${GITHUB_PATH}"
           if command -v clang >/dev/null 2>&1; then
             echo "BLOOD_CC=$(command -v clang)" >> "${GITHUB_ENV}"
           fi
 
-      - name: Build boxc/native cdylib
+      - name: Cache boxc_native build
+        id: boxc-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            boxc/native/target/release/libboxc_native.so
+            boxc/native/target/release/libboxc_native.dylib
+            boxc/native/target/release/libboxc_native.a
+            boxc/native/target/release/deps
+            boxc/native/target/release/.fingerprint
+          key: boxc-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('boxc/native/Cargo.toml', 'boxc/native/Cargo.lock', 'boxc/native/src/**') }}
+
+      - name: Install Rust toolchain
+        if: steps.boxc-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build boxc/native cdylib & staticlib
+        if: steps.boxc-cache.outputs.cache-hit != 'true'
         run: cargo build --release --manifest-path boxc/native/Cargo.toml
 
       - name: Check, lint, and test (release)

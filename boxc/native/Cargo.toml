@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 
 [lib]
 name = "boxc_native"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 oxc = { version = "=0.153.0", default-features = false, features = ["ast_visit", "codegen", "regular_expression", "semantic", "transformer"] }
