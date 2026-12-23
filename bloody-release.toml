@@ -4,7 +4,7 @@
 
 [workspace]
 allow_dirty = false
-changelog_update = true
+changelog_update = false
 changelog_path = "CHANGELOG.md"
 dependencies_update = true
 git_tag_name = "v{{ version }}"
@@ -19,6 +19,7 @@ verify_test = true
 [[package]]
 name = "bjs"
 version_group = "bjs"
+changelog_update = true
 git_tag_enable = true
 
 [[package]]
