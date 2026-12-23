@@ -1,0 +1,6 @@
+.blood/
+*.exe
+*.obj
+*.pdb
+target/
+artifacts-temp/
