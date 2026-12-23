@@ -1,0 +1,30 @@
+# BloodyRelease configuration for BJs.
+# Keeps all 3 workspace members aligned on a single vX.Y.Z tag;
+# existing `.github/workflows/release.yml` builds native artifacts and publishes GitHub Releases.
+
+[workspace]
+allow_dirty = false
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+dependencies_update = true
+git_tag_name = "v{{ version }}"
+git_tag_enable = false
+git_release_enable = false
+pr_name = "chore: release v{{ version }}"
+pr_labels = ["release"]
+verify_check = true
+verify_lint = true
+verify_test = true
+
+[[package]]
+name = "bjs"
+version_group = "bjs"
+git_tag_enable = true
+
+[[package]]
+name = "bquickjs"
+version_group = "bjs"
+
+[[package]]
+name = "boxc"
+version_group = "bjs"
