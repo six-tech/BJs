@@ -1,0 +1,292 @@
+namespace boxc
+
+priv fn char_column(code: str, line: u32, byte_column: u32) -> u32 {
+    let lines: Vec<str> = code.split("\n")
+    if line == 0 || line.to_u64() > lines.len() {
+        return byte_column
+    }
+    let text: str = lines[line.to_u64() - 1]
+    let target: u64 = if byte_column > 0 { byte_column.to_u64() - 1 } else { 0 }
+    let capped: u64 = if target < text.len() { target } else { text.len() }
+    let safe_end: u64 = text.floor_char_boundary(capped)
+    let prefix: view str = text[0..safe_end]
+    let count: u32 = 0
+    for _ch in prefix.chars() {
+        count += 1
+    }
+    count + 1
+}
+
+priv fn uninstrumented(insertions: [bjs.TextInsertion], gen_line: u32, gen_col: u32) -> (u32, u32) {
+    let shift: u32 = 0
+    for ins in insertions {
+        let ins_line: u32 = ins.line + 1
+        let ins_col: u32 = ins.col + 1
+        if ins_line != gen_line || gen_col < ins_col {
+            continue
+        }
+        if gen_col < ins_col + ins.len {
+            return (ins_line, ins_col - shift)
+        }
+        shift += ins.len
+    }
+    (gen_line, gen_col - shift)
+}
+
+priv fn remap_position(out: bjs.CompiledOutput, gen_line: u32, gen_col: u32) -> (u32, u32) {
+    let (u_line, u_col) = uninstrumented(out.insertions.view_of(), gen_line, gen_col)
+    if out.mappings.is_empty() {
+        return (u_line, u_col)
+    }
+    let target_line: u32 = u_line - 1
+    let target_col: u32 = if u_col > 0 { u_col - 1 } else { 0 }
+    let found: Option<bjs.SourceMapping> = .None
+    for m in out.mappings {
+        if m.gen_line < target_line || (m.gen_line == target_line && m.gen_col <= target_col) {
+            found = .Some(m)
+        } else {
+            break
+        }
+    }
+    match found {
+        .Some(m) if m.gen_line == target_line => (m.src_line + 1, m.src_col + 1 + (target_col - m.gen_col))
+        .Some(m) => (m.src_line + 1, m.src_col + 1)
+        .None => (1, 1)
+    }
+}
+
+priv fn find_line_col(text: str, needle: str) -> (u32, u32) {
+    let offset: u64 = text.find(needle) ?? 0
+    let prefix: view str = text[0..offset]
+    let line: u32 = 1
+    let col: u32 = 1
+    for ch in prefix.chars() {
+        if ch == 10 {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    (line, col)
+}
+
+test "check_expression accepts valid JS and TS and rejects syntax errors with positions" {
+    provide { TsCompiler.Oxc } {
+        let ok_js = try { bjs.TsCompiler.check_expression("({ value: base.value * 2, unit: 'px' })", .JavaScript)?; true } catch { bjs.JsDiagnostic { .. } => false }
+        assert ok_js
+
+        let ok_ts = try { bjs.TsCompiler.check_expression("({ value: (base.value as number) * 2, unit: base.unit } satisfies { value: number; unit: string })", .TypeScript)?; true } catch { bjs.JsDiagnostic { .. } => false }
+        assert ok_ts
+
+        let js_err: Option<bjs.JsDiagnostic> = try {
+            bjs.TsCompiler.check_expression("({ value: base.value *, unit: 'px' })", .JavaScript)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert js_err is .Some(d) && d.kind == .Syntax && d.message.contains("SyntaxError") && d.line == .Some(1) && d.column == .Some(23)
+
+        let ts_err: Option<bjs.JsDiagnostic> = try {
+            bjs.TsCompiler.check_expression("({\n  value: base.value as,\n  unit: 'px' })", .TypeScript)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert ts_err is .Some(d) && d.kind == .Syntax && d.message.contains("SyntaxError") && d.line == .Some(2) && d.column == .Some(23)
+
+        let stmt_err: Option<bjs.JsDiagnostic> = try {
+            bjs.TsCompiler.check_expression("1; export const x = 2", .JavaScript)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert stmt_err is .Some(d) && d.kind == .Syntax
+    }
+}
+
+test "compile_module strips TS types and remaps source positions 1:1" {
+    provide { TsCompiler.Oxc } {
+        let src: str = "import type { T } from 'types';\nimport { add } from 'math';\nexport const value: number = add(1 as number, 2);\nconst helper = (x: number): number => x * 2;\nexport default helper(value);"
+        let opts = bjs.CompileOptions { source_map: true, instrument_stack_checks: false }
+        let out = try { bjs.TsCompiler.compile_module(src, .TypeScript, opts)? } catch { bjs.JsDiagnostic { .. } => bjs.CompiledOutput.new("") }
+        assert !out.code.is_empty()
+        assert !out.code.contains("import type")
+        assert !out.code.contains(": number")
+        assert !out.code.contains("as number")
+        assert out.imports.len() == 1 && out.imports[0] == "math"
+        assert out.top_level.contains("value") && out.top_level.contains("helper")
+        assert !out.mappings.is_empty()
+
+        let (gen_line, gen_col) = find_line_col(out.code, "add(")
+        let (src_line, src_col) = remap_position(out, gen_line, gen_col)
+        assert src_line == 3 && src_col >= 28 && src_col <= 35
+
+        let (h_gen_line, h_gen_col) = find_line_col(out.code, "helper(value)")
+        let (h_src_line, _h_src_col) = remap_position(out, h_gen_line, h_gen_col)
+        assert h_src_line == 5
+    }
+}
+
+test "compile_module reports early semantic errors with authored positions" {
+    provide { TsCompiler.Oxc } {
+        let opts = bjs.CompileOptions {}
+        let redecl: Option<bjs.JsDiagnostic> = try {
+            let _out = bjs.TsCompiler.compile_module("(() => {\n  let a = 1;\n  let a = 2;\n  return a;\n})()", .JavaScript, opts)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert redecl is .Some(d) && d.kind == .Semantic && d.message.contains("SyntaxError") && d.line == .Some(3)
+
+        let ts_redecl: Option<bjs.JsDiagnostic> = try {
+            let _out = bjs.TsCompiler.compile_module("(() => {\n  const b: number = 1;\n  let b = 2;\n  return b;\n})()", .TypeScript, opts)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert ts_redecl is .Some(d) && d.kind == .Semantic && d.message.contains("SyntaxError") && d.line == .Some(3)
+
+        let octal: Option<bjs.JsDiagnostic> = try {
+            let _out = bjs.TsCompiler.compile_module("(() => {\n  return { value: 010, unit: 'px' };\n})()", .JavaScript, opts)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert octal is .Some(d) && d.kind == .Semantic && d.message.contains("SyntaxError") && d.line == .Some(2)
+    }
+}
+
+test "compile_module reports RegExp syntax errors and excessive nesting with positions" {
+    provide { TsCompiler.Oxc } {
+        let opts = bjs.CompileOptions {}
+        let dup_group: Option<bjs.JsDiagnostic> = try {
+            let _out = bjs.TsCompiler.compile_module("(() => {\n  /(?<a>x)(?<a>y)/;\n  return 1;\n})()", .JavaScript, opts)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert dup_group is .Some(d) && d.kind == .Regex && d.message.contains("SyntaxError") && d.line == .Some(2)
+
+        let bad_escape: Option<bjs.JsDiagnostic> = try {
+            let _out = bjs.TsCompiler.compile_module("const r = /[z-a]/;", .JavaScript, opts)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert bad_escape is .Some(d) && d.kind == .Regex && d.line == .Some(1)
+
+        let opens: str = ""
+        let closes: str = ""
+        for _ in 0..25 {
+            opens.push("(")
+            closes.push(")")
+        }
+        let pad: str = ""
+        for _ in 0..320 {
+            pad.push("0,")
+        }
+        let deep_re: str = "(/${opens}a${closes}/.test('a') ? 1 : 0) + [${pad}].length * 0"
+        let nest_err: Option<bjs.JsDiagnostic> = try {
+            let _out = bjs.TsCompiler.compile_module(deep_re, .JavaScript, opts)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert nest_err is .Some(d) && d.kind == .Regex && d.message.contains("nests too deeply")
+    }
+}
+
+test "compile_module collects static imports and rejects dynamic import and freeze module" {
+    provide { TsCompiler.Oxc } {
+        let opts = bjs.CompileOptions {}
+        let ok_src: str = "import { a } from 'mod/a';\nexport { b } from 'mod/b';\nexport * from 'mod/c';\nexport const x = a;"
+        let ok_out = try { bjs.TsCompiler.compile_module(ok_src, .JavaScript, opts)? } catch { bjs.JsDiagnostic { .. } => bjs.CompiledOutput.new("") }
+        assert ok_out.imports.len() == 3 && ok_out.imports[0] == "mod/a" && ok_out.imports[1] == "mod/b" && ok_out.imports[2] == "mod/c"
+        assert ok_out.top_level.contains("x") && !ok_out.top_level.contains("a")
+
+        let dyn_err: Option<bjs.JsDiagnostic> = try {
+            let _out = bjs.TsCompiler.compile_module("export const x = import('mod/a');", .JavaScript, opts)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert dyn_err is .Some(d) && d.kind == .Semantic && d.message.contains("dynamic `import()`") && d.line == .Some(1)
+
+        let freeze_err: Option<bjs.JsDiagnostic> = try {
+            let _out = bjs.TsCompiler.compile_module("import { check } from 'dxn.dtcg/freeze';\nexport const x = check;", .JavaScript, opts)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert freeze_err is .Some(d) && d.kind == .Semantic && d.message.contains("dxn.dtcg/freeze") && d.line == .Some(1)
+
+        let custom_opts = bjs.CompileOptions { freeze_specifier: .Some("custom/freeze") }
+        let custom_err: Option<bjs.JsDiagnostic> = try {
+            let _out = bjs.TsCompiler.compile_module("import { check } from 'custom/freeze';", .JavaScript, custom_opts)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert custom_err is .Some(d) && d.kind == .Semantic && d.message.contains("custom/freeze")
+    }
+}
+
+test "compile_module instruments try/catch/finally and iterator return without shifting lines" {
+    provide { TsCompiler.Oxc } {
+        let src: str = "export function run() { try { return 1; } catch (e) { return 2; } finally { cleanup(); } }\nexport const it = { return(x) { var x; return x; } };"
+        let opts = bjs.CompileOptions { instrument_stack_checks: true }
+        let out = try { bjs.TsCompiler.compile_module(src, .JavaScript, opts)? } catch { bjs.JsDiagnostic { .. } => bjs.CompiledOutput.new("") }
+        assert out.code.contains("__dxn_dtcg_check(")
+        assert out.code.contains("__dxn_dtcg_checked(")
+        assert out.code.contains("from \"dxn.dtcg/freeze\"")
+        assert !out.insertions.is_empty()
+        assert out.root_names.contains("__dxn_dtcg_check")
+        assert out.root_names.contains("cleanup")
+
+        let (gen_line, gen_col) = find_line_col(out.code, "cleanup()")
+        let (orig_line, orig_col) = uninstrumented(out.insertions.view_of(), gen_line, gen_col)
+        let (expected_line, expected_col) = find_line_col(src, "cleanup()")
+        assert orig_line == expected_line && orig_col == expected_col
+
+        let (ret_line, ret_col) = find_line_col(out.code, "return x;")
+        let (ret_orig_line, ret_orig_col) = uninstrumented(out.insertions.view_of(), ret_line, ret_col)
+        let (ret_exp_line, ret_exp_col) = find_line_col(src, "return x;")
+        assert ret_orig_line == ret_exp_line && ret_orig_col == ret_exp_col
+
+        // Non-ASCII character column helper check
+        let utf8_line: str = "const s = 'éééééé'; null.a;"
+        let null_byte_col: u32 = (utf8_line.find("null") ?? 0).to_u32() + 1
+        assert char_column(utf8_line, 1, null_byte_col) == 21
+    }
+}
+
+test "is_valid_identifier supports Unicode ES identifiers" {
+    provide { TsCompiler.Oxc } {
+        assert bjs.TsCompiler.is_valid_identifier("foo")
+        assert bjs.TsCompiler.is_valid_identifier("$$bar_1")
+        assert bjs.TsCompiler.is_valid_identifier("café")
+        assert bjs.TsCompiler.is_valid_identifier("αβγ")
+        assert bjs.TsCompiler.is_valid_identifier("a\u{200C}b")
+        assert !bjs.TsCompiler.is_valid_identifier("")
+        assert !bjs.TsCompiler.is_valid_identifier("1abc")
+        assert !bjs.TsCompiler.is_valid_identifier("foo-bar")
+        assert !bjs.TsCompiler.is_valid_identifier("a b")
+    }
+}
+
+test "validate_dts accepts valid declarations and rejects invalid syntax" {
+    provide { TsCompiler.Oxc } {
+        let valid_dts: str = "interface Color { colorSpace: string; components: [number | \"none\", number | \"none\", number | \"none\"]; }\ndeclare module \"brand/spacing\" {\n  export const step: (index: number) => number;\n}\n"
+        let ok = try { bjs.TsCompiler.validate_dts(valid_dts)?; true } catch { bjs.JsDiagnostic { .. } => false }
+        assert ok
+
+        let bad_dts: Option<bjs.JsDiagnostic> = try {
+            bjs.TsCompiler.validate_dts("declare module \"brand/bad\" { export const x: ; }")?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert bad_dts is .Some(d) && d.kind == .TypeStrip && d.message.contains("SyntaxError") && d.line == .Some(1)
+    }
+}

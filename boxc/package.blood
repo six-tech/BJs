@@ -1,9 +1,26 @@
-/// OXC Rust cdylib backend implementing bjs.TsCompiler.
+/// OXC 0.153.0 Rust cdylib backend implementing bjs.TsCompiler.
 Package {
     name: "boxc"
     version: "0.1.0"
     caps: []
     test_caps: []
+    ffi: Ffi {
+        symbols: ["boxc_*"]
+        windows: Link {
+            lib_dirs: ["native/target/release"]
+            libs: ["boxc_native.dll"]
+        }
+        linux: Link {
+            lib_dirs: ["native/target/release"]
+            libs: ["boxc_native"]
+            ld_flags: [r"-Wl,-rpath,$ORIGIN", "-Wl,-rpath,native/target/release"]
+        }
+        macos: Link {
+            lib_dirs: ["native/target/release"]
+            libs: ["boxc_native"]
+            ld_flags: ["-Wl,-rpath,@loader_path", "-Wl,-rpath,native/target/release"]
+        }
+    }
     deps: [
         Dep { name: "bjs" }
     ]

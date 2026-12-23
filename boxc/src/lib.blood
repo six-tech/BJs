@@ -1,6 +1,2 @@
+// OXC 0.153.0 Rust cdylib implementation of bjs.TsCompiler.
 namespace boxc
-
-/// Placeholder version marker until Wave 1 implements OXC 0.153.0 Rust cdylib FFI.
-pub fn stub_marker() -> u64 {
-    0
-}

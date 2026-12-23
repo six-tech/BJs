@@ -1,0 +1,175 @@
+namespace boxc
+
+priv const FLAG_SOURCE_MAP: u32 = 1
+priv const FLAG_INSTRUMENT_STACK_CHECKS: u32 = 2
+
+priv fn lang_tag(lang: bjs.SourceLang) -> u32 {
+    match lang {
+        .JavaScript => 0
+        .TypeScript => 1
+    }
+}
+
+priv fn parse_kind(kind: str) -> bjs.JsDiagnosticKind {
+    match kind {
+        "syntax" => .Syntax
+        "semantic" => .Semantic
+        "type_strip" => .TypeStrip
+        "regex" => .Regex
+        "fuel_exhausted" => .FuelExhausted
+        "memory_limit" => .MemoryLimit
+        "stack_overflow" => .StackOverflow
+        "runtime_throw" => .RuntimeThrow
+        "cyclic_import" => .CyclicImport
+        "missing_module" => .MissingModule
+        "cap_denied" => .CapDenied
+        _ => .HostError
+    }
+}
+
+priv fn opt_u32_field(obj: std.json.Cursor, key: str) -> Option<u32> fails { std.json.Bad } {
+    match obj.opt_field(key)? {
+        .None => .None
+        .Some(val) => match val.kind()? {
+            .Null => .None
+            _ => .Some(val.as_u64()?.to_u32())
+        }
+    }
+}
+
+priv fn parse_error_object(err: std.json.Cursor) -> bjs.JsDiagnostic fails { std.json.Bad } {
+    let kind_str: str = err.field("kind")?.as_str()?
+    let message: str = err.field("message")?.as_str()?
+    let line: Option<u32> = opt_u32_field(err, "line")?
+    let column: Option<u32> = opt_u32_field(err, "column")?
+    bjs.JsDiagnostic {
+        kind: parse_kind(kind_str)
+        message
+        line
+        column
+    }
+}
+
+priv fn parse_error_envelope(json: str) -> bjs.JsDiagnostic {
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(json)
+        let err: std.json.Cursor = root.field("error")?
+        parse_error_object(err)?
+    } catch {
+        std.json.Bad { .. } => bjs.JsDiagnostic.new(.HostError, "malformed diagnostic JSON from boxc_native")
+    }
+}
+
+priv fn read_str_array(parent: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let arr: std.json.Cursor = parent.field(key)?
+    while arr.next_elem()? is .Some(item) {
+        out.push(item.as_str()?)
+    }
+    out
+}
+
+priv fn read_insertions(parent: std.json.Cursor) -> Vec<bjs.TextInsertion> fails { std.json.Bad } {
+    let out: Vec<bjs.TextInsertion> = []
+    let arr: std.json.Cursor = parent.field("insertions")?
+    while arr.next_elem()? is .Some(item) {
+        let line: u32 = item.field("line")?.as_u64()?.to_u32()
+        let col: u32 = item.field("col")?.as_u64()?.to_u32()
+        let len: u32 = item.field("len")?.as_u64()?.to_u32()
+        out.push(bjs.TextInsertion { line, col, len })
+    }
+    out
+}
+
+priv fn read_mappings(parent: std.json.Cursor) -> Vec<bjs.SourceMapping> fails { std.json.Bad } {
+    let out: Vec<bjs.SourceMapping> = []
+    let arr: std.json.Cursor = parent.field("mappings")?
+    while arr.next_elem()? is .Some(item) {
+        let gen_line: u32 = item.field("gen_line")?.as_u64()?.to_u32()
+        let gen_col: u32 = item.field("gen_col")?.as_u64()?.to_u32()
+        let src_line: u32 = item.field("src_line")?.as_u64()?.to_u32()
+        let src_col: u32 = item.field("src_col")?.as_u64()?.to_u32()
+        out.push(bjs.SourceMapping { gen_line, gen_col, src_line, src_col })
+    }
+    out
+}
+
+priv fn parse_compile_envelope(json: str) -> bjs.CompiledOutput fails { bjs.JsDiagnostic } {
+    let parsed: Result<bjs.CompiledOutput, bjs.JsDiagnostic> = try {
+        let root: std.json.Cursor = std.json.Cursor.new(json)
+        let ok: bool = root.field("ok")?.as_bool()?
+        if !ok {
+            let err: std.json.Cursor = root.field("error")?
+            .Err(parse_error_object(err)?)
+        } else {
+            let code: str = root.field("code")?.as_str()?
+            let imports: Vec<str> = read_str_array(root, "imports")?
+            let top_level: Vec<str> = read_str_array(root, "top_level")?
+            let root_names: Vec<str> = read_str_array(root, "root_names")?
+            let insertions: Vec<bjs.TextInsertion> = read_insertions(root)?
+            let mappings: Vec<bjs.SourceMapping> = read_mappings(root)?
+            .Ok(bjs.CompiledOutput {
+                code
+                imports
+                top_level
+                root_names
+                insertions
+                mappings
+            })
+        }
+    } catch {
+        std.json.Bad { .. } => .Err(bjs.JsDiagnostic.new(.HostError, "malformed compile JSON from boxc_native"))
+    }
+    match move parsed {
+        .Ok(out) => out
+        .Err(diag) => fail diag
+    }
+}
+
+/// OXC 0.153.0 implementation of bjs.TsCompiler backed by boxc_native cdylib.
+pub layer TsCompiler.Oxc: bjs.TsCompiler needs { BoxcFfi } {
+    fn check_expression(source: str, lang: bjs.SourceLang) -> () fails { bjs.JsDiagnostic } {
+        match BoxcFfi.check_expression(source, lang_tag(lang)) {
+            .None => ()
+            .Some(buf) => {
+                let json: str = read_and_free_buf(buf)?
+                fail parse_error_envelope(json)
+            }
+        }
+    }
+
+    fn compile_module(source: str, lang: bjs.SourceLang, options: bjs.CompileOptions) -> bjs.CompiledOutput fails { bjs.JsDiagnostic } {
+        let flags: u32 = 0
+        if options.source_map {
+            flags |= FLAG_SOURCE_MAP
+        }
+        if options.instrument_stack_checks {
+            flags |= FLAG_INSTRUMENT_STACK_CHECKS
+        }
+        let freeze_spec: str = match options.freeze_specifier {
+            .Some(spec) => spec
+            .None => ""
+        }
+        match BoxcFfi.compile_module(source, lang_tag(lang), flags, freeze_spec) {
+            .None => fail bjs.JsDiagnostic.new(.HostError, "boxc_native returned null compile buffer")
+            .Some(buf) => {
+                let json: str = read_and_free_buf(buf)?
+                parse_compile_envelope(json)?
+            }
+        }
+    }
+
+    fn is_valid_identifier(name: str) -> bool {
+        BoxcFfi.is_valid_identifier(name) != 0
+    }
+
+    fn validate_dts(source: str) -> () fails { bjs.JsDiagnostic } {
+        match BoxcFfi.validate_dts(source) {
+            .None => ()
+            .Some(buf) => {
+                let json: str = read_and_free_buf(buf)?
+                fail parse_error_envelope(json)
+            }
+        }
+    }
+}

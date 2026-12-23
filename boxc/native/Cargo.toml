@@ -1,0 +1,14 @@
+[package]
+name = "boxc_native"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "boxc_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+oxc = { version = "=0.153.0", default-features = false, features = ["ast_visit", "codegen", "regular_expression", "semantic", "transformer"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
