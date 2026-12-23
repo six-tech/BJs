@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   verify:
@@ -15,7 +16,7 @@ jobs:
     env:
       BLOOD_VERSION: "0.0.19"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Clang 16+ (Linux)
         if: runner.os == 'Linux'

@@ -2035,7 +2035,14 @@ static void bqs_worker_loop(BqsEngine *vm) {
         vm->op = BQS_OP_NONE;
         if (op == BQS_OP_EXIT) {
             vm->state = BQS_STATE_IDLE;
+#ifdef _WIN32
             bqs_yield_to_caller(vm);
+#else
+            pthread_mutex_lock(&vm->mu);
+            vm->turn = 0;
+            pthread_cond_signal(&vm->cv_caller);
+            pthread_mutex_unlock(&vm->mu);
+#endif
             return;
         }
         vm->state = BQS_STATE_RUNNING;
