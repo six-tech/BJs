@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_VERSION: "0.0.19"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang 16+ (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -sm)" in
+            "Darwin arm64") host=macos-arm64 ;;
+            "Linux x86_64") host=linux-x86_64 ;;
+            "Linux aarch64") host=linux-arm64 ;;
+            *) echo "Unsupported runner: $(uname -sm)" >&2; exit 1 ;;
+          esac
+          archive="blood-${BLOOD_VERSION}-${host}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "${tmp}" && grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256 && (sha256sum -c archive.sha256 || shasum -a 256 -c archive.sha256))
+          mkdir -p "${HOME}/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/blood"
+          echo "${HOME}/.local/blood" >> "${GITHUB_PATH}"
+          if command -v clang >/dev/null 2>&1; then
+            echo "BLOOD_CC=$(command -v clang)" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Build boxc/native cdylib
+        run: cargo build --release --manifest-path boxc/native/Cargo.toml
+
+      - name: Check, lint, and test (release)
+        run: |
+          blood --version
+          blood check bjs
+          blood lint bjs
+          blood test --release --all-reaching bjs
+          blood check bquickjs
+          blood lint bquickjs
+          blood test --release --all-reaching bquickjs
+          blood check boxc
+          blood lint boxc
+          blood test --release --all-reaching boxc
+
+      - name: Audit zero unsafe in .blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -rnE '\bunsafe\b' --include='*.blood' bjs bquickjs boxc; then
+            echo "Found forbidden unsafe keyword in .blood file" >&2
+            exit 1
+          fi
