@@ -1,0 +1,296 @@
+namespace bquickjs.tests
+
+priv fn no_dispatch(_m: str, _e: str, _a: str) -> Result<str, bjs.HostError> {
+    .Err(bjs.HostError { message: "unexpected host call" })
+}
+
+priv fn expect_err(
+    h: bjs.EngineHandle,
+    spec: str,
+    src: str,
+    args: str
+) -> bjs.JsDiagnostic needs { bjs.JsEngine } {
+    try {
+        let out = bjs.JsEngine.eval_expr(h, spec, src, args) { m, e, a => no_dispatch(m, e, a) }?
+        assert out == "<expected-error>"
+        bjs.JsDiagnostic.new(.HostError, "unreachable")
+    } catch {
+        err => err
+    }
+}
+
+test "bquickjs basic eval and wrapper caching" {
+    provide { bquickjs.QuickJs } {
+        let h = bjs.JsEngine.create(bjs.EngineConfig {})?
+        defer bjs.JsEngine.destroy(move h)
+
+        let src = "export default (a, b) => ({ sum: a + b, label: 'ok' })"
+        let r1 = bjs.JsEngine.eval_expr(h, "expr:add", src, "[19, 23]") { m, e, a => no_dispatch(m, e, a) }?
+        assert r1 == "{\"sum\":42,\"label\":\"ok\"}"
+
+        // Second call reuses the compiled expression module with new args.
+        let r2 = bjs.JsEngine.eval_expr(h, "expr:add", src, "[100, -5]") { m, e, a => no_dispatch(m, e, a) }?
+        assert r2 == "{\"sum\":95,\"label\":\"ok\"}"
+    }
+}
+
+test "bquickjs JSON round-trip normalizes -0.0 and rejects non-JSON" {
+    provide { bquickjs.QuickJs } {
+        let h = bjs.JsEngine.create(bjs.EngineConfig {})?
+        defer bjs.JsEngine.destroy(move h)
+
+        let neg_zero = bjs.JsEngine.eval_expr(h, "expr:nz", "export default () => -0.0", "[]") { m, e, a => no_dispatch(m, e, a) }?
+        assert neg_zero == "0"
+
+        let big_int = bjs.JsEngine.eval_expr(h, "expr:bi", "export default () => 9007199254740992.0", "[]") { m, e, a => no_dispatch(m, e, a) }?
+        assert big_int == "9007199254740992"
+
+        let ordered = bjs.JsEngine.eval_expr(h, "expr:ord", "export default (x) => x", "[{\"z\":1,\"a\":2,\"m\":[true,false,null,1.5,\"hi\"]}]") { m, e, a => no_dispatch(m, e, a) }?
+        assert ordered == "{\"z\":1,\"a\":2,\"m\":[true,false,null,1.5,\"hi\"]}"
+
+        let e_nan = expect_err(h, "expr:nan", "export default () => ({ v: NaN })", "[]")
+        assert e_nan.kind == .RuntimeThrow
+        assert e_nan.message.contains("NaN")
+
+        let e_inf = expect_err(h, "expr:inf", "export default () => 1 / 0", "[]")
+        assert e_inf.kind == .RuntimeThrow
+        assert e_inf.message.contains("infinity")
+
+        let e_undef = expect_err(h, "expr:undef", "export default () => undefined", "[]")
+        assert e_undef.kind == .RuntimeThrow
+        assert e_undef.message.contains("undefined")
+
+        let e_fn = expect_err(h, "expr:fn", "export default () => () => 1", "[]")
+        assert e_fn.kind == .RuntimeThrow
+        assert e_fn.message.contains("function")
+
+        let e_sym = expect_err(h, "expr:sym", "export default () => Symbol('x')", "[]")
+        assert e_sym.kind == .RuntimeThrow
+        assert e_sym.message.contains("symbol")
+
+        let e_proto = expect_err(h, "expr:proto", "export default () => new Map()", "[]")
+        assert e_proto.kind == .RuntimeThrow
+        assert e_proto.message.contains("prototype")
+    }
+}
+
+test "bquickjs static and cyclic ES modules" {
+    provide { bquickjs.QuickJs } {
+        let h = bjs.JsEngine.create(bjs.EngineConfig {})?
+        defer bjs.JsEngine.destroy(move h)
+
+        bjs.JsEngine.register_module(h, "./dir/math.js", bjs.ModuleSource.javascript("export const add = (a, b) => a + b"))?
+        bjs.JsEngine.register_module(h, "./dir/entry.js", bjs.ModuleSource.javascript("import { add } from './math.js'\nexport default add(10, 32)"))?
+        let static_out = bjs.JsEngine.eval_module(h, "./dir/entry.js") { m, e, a => no_dispatch(m, e, a) }?
+        assert static_out == "42"
+
+        // Mutual recursion across cyclic ES modules (live function bindings).
+        bjs.JsEngine.register_module(h, "./cyc/a.js", bjs.ModuleSource.javascript("import { isOdd } from './b.js'\nexport function isEven(n) { return n === 0 ? true : isOdd(n - 1) }\nexport default isEven(10)"))?
+        bjs.JsEngine.register_module(h, "./cyc/b.js", bjs.ModuleSource.javascript("import { isEven } from './a.js'\nexport function isOdd(n) { return n === 0 ? false : isEven(n - 1) }"))?
+        let cyc_out = bjs.JsEngine.eval_module(h, "./cyc/a.js") { m, e, a => no_dispatch(m, e, a) }?
+        assert cyc_out == "true"
+
+        // Missing module returns MissingModule diagnostic.
+        bjs.JsEngine.register_module(h, "bad-import", bjs.ModuleSource.javascript("import { x } from 'does-not-exist'\nexport default x"))?
+        let miss_err = try {
+            let _ = bjs.JsEngine.eval_module(h, "bad-import") { m, e, a => no_dispatch(m, e, a) }?
+            bjs.JsDiagnostic.new(.HostError, "unreachable")
+        } catch {
+            err => err
+        }
+        assert miss_err.kind == .MissingModule
+
+        // TypeScript source rejected directly by bquickjs (must be stripped by TsCompiler first).
+        let ts_err = try {
+            bjs.JsEngine.register_module(h, "raw.ts", bjs.ModuleSource.typescript("export const x: number = 1"))?
+            bjs.JsDiagnostic.new(.HostError, "unreachable")
+        } catch {
+            err => err
+        }
+        assert ts_err.kind == .TypeStrip
+    }
+}
+
+test "bquickjs native module sync dispatch, NaN guard, and error propagation" {
+    provide { bquickjs.QuickJs } {
+        let h = bjs.JsEngine.create(bjs.EngineConfig {})?
+        defer bjs.JsEngine.destroy(move h)
+
+        let exports = [
+            bjs.NativeExportDesc.new("double", .Some(1)),
+            bjs.NativeExportDesc.new("failNow", .Some(0)),
+            bjs.NativeExportDesc.new("failType", .Some(0)),
+        ]
+        bjs.JsEngine.register_native_module(h, "host:math", exports)?
+
+        let res = bjs.JsEngine.eval_expr(
+            h,
+            "expr:nat",
+            "import { double, failNow, failType } from 'host:math'\nexport default (x) => { const a = double(x); let b = ''; let c = ''; try { failNow() } catch (e) { b = e.message } try { failType() } catch (e) { c = e.name + ':' + e.message } return { a: double(a), b, c } }",
+            "[7]"
+        ) { mod_name, exp_name, args_json =>
+            if mod_name == "host:math" && exp_name == "double" {
+                if args_json == "[7]" { .Ok("14") } else if args_json == "[14]" { .Ok("28") } else { .Err(bjs.HostError { message: "bad args: $args_json" }) }
+            } else if exp_name == "failNow" {
+                .Err(bjs.HostError { message: "boom" })
+            } else if exp_name == "failType" {
+                .Err(bjs.HostError { message: "TypeError: expected number" })
+            } else {
+                .Err(bjs.HostError { message: "unknown export" })
+            }
+        }?
+        assert res == "{\"a\":28,\"b\":\"host:math.failNow: boom\",\"c\":\"TypeError:host:math.failType: expected number\"}"
+
+        // NaN/Infinity rejected by BRIDGE_SOURCE before host dispatch runs.
+        let bridge_err = expect_err(h, "expr:nat_nan", "import { double } from 'host:math'\nexport default () => double(NaN)", "[]")
+        assert bridge_err.message.contains("must be a finite number")
+
+        // Uncaught host error propagates as RuntimeThrow.
+        let uncaught = try {
+            let _ = bjs.JsEngine.eval_expr(h, "expr:nat_err", "import { failNow } from 'host:math'\nexport default () => failNow()", "[]") { _m, _e, _a =>
+                .Err(bjs.HostError { message: "hard failure" })
+            }?
+            bjs.JsDiagnostic.new(.HostError, "unreachable")
+        } catch {
+            err => err
+        }
+        assert uncaught.kind == .RuntimeThrow
+        assert uncaught.message.contains("host:math.failNow: hard failure")
+    }
+}
+
+test "bquickjs HARDEN blocks ambient capabilities and freezes globals and inputs" {
+    provide { bquickjs.QuickJs } {
+        let h = bjs.JsEngine.create(bjs.EngineConfig { harden: true })?
+        defer bjs.JsEngine.destroy(move h)
+
+        let absent = bjs.JsEngine.eval_expr(
+            h,
+            "expr:absent",
+            "export default () => ({ eval: typeof eval, promise: typeof Promise, qmt: typeof queueMicrotask, date: typeof Date, proxy: typeof Proxy, weakRef: typeof WeakRef, fromAsync: typeof Array.fromAsync, asyncDisp: typeof AsyncDisposableStack, compile: typeof RegExp.prototype.compile, stackLimit: Error.stackTraceLimit === undefined, prepStack: Error.prepareStackTrace === undefined })",
+            "[]"
+        ) { m, e, a => no_dispatch(m, e, a) }?
+        assert absent == "{\"eval\":\"undefined\",\"promise\":\"undefined\",\"qmt\":\"undefined\",\"date\":\"undefined\",\"proxy\":\"undefined\",\"weakRef\":\"undefined\",\"fromAsync\":\"undefined\",\"asyncDisp\":\"undefined\",\"compile\":\"undefined\",\"stackLimit\":true,\"prepStack\":true}"
+
+        let fn_err = expect_err(h, "expr:fn_ctor", "export default () => Function('return 1')()", "[]")
+        assert fn_err.kind == .CapDenied
+        assert fn_err.message.contains("Function constructor")
+
+        let afn_err = expect_err(h, "expr:afn_ctor", "export default () => (async function(){}).constructor('return 1')", "[]")
+        assert afn_err.kind == .CapDenied
+
+        let gfn_err = expect_err(h, "expr:gfn_ctor", "export default () => (function*(){}).constructor('return 1')", "[]")
+        assert gfn_err.kind == .CapDenied
+
+        let rng_err = expect_err(h, "expr:rng", "export default () => Math.random()", "[]")
+        assert rng_err.kind == .CapDenied
+        assert rng_err.message.contains("Math.random")
+
+        // RegExp 20-level nesting guard on RegExp and String.prototype.{match,matchAll,search}.
+        let deep_re = expect_err(h, "expr:re21", "export default () => new RegExp('('.repeat(21) + 'a' + ')'.repeat(21))", "[]")
+        assert deep_re.kind == .Syntax
+        assert deep_re.message.contains("nests too deeply")
+
+        let deep_match = expect_err(h, "expr:match21", "export default () => 'a'.match('('.repeat(21) + 'a' + ')'.repeat(21))", "[]")
+        assert deep_match.kind == .Syntax
+
+        let deep_search = expect_err(h, "expr:search21", "export default () => 'a'.search('('.repeat(21) + 'a' + ')'.repeat(21))", "[]")
+        assert deep_search.kind == .Syntax
+
+        // Mutating globalThis or frozen inputs throws TypeError in strict mode.
+        let mut_global = expect_err(h, "expr:mutg", "export default () => { globalThis.x = 1; return 1 }", "[]")
+        assert mut_global.kind == .RuntimeThrow
+        assert mut_global.message.contains("TypeError")
+
+        let mut_proto = expect_err(h, "expr:mutp", "export default () => { Object.prototype.polluted = 1; return 1 }", "[]")
+        assert mut_proto.kind == .RuntimeThrow
+
+        let mut_input = expect_err(h, "expr:muti", "export default (x) => { x.nested.v = 9; return x.nested.v }", "[{\"nested\":{\"v\":1}}]")
+        assert mut_input.kind == .RuntimeThrow
+
+        // Override mistake stays intact: assigning constructor on a subclass prototype works.
+        let ovr = bjs.JsEngine.eval_expr(h, "expr:ovr", "export default () => { function Sub() {} Sub.prototype.constructor = Sub; return Sub.prototype.constructor === Sub }", "[]") { m, e, a => no_dispatch(m, e, a) }?
+        assert ovr == "true"
+
+        // Direct import of dxn.dtcg/native is denied for non-native modules.
+        bjs.JsEngine.register_module(h, "sneaky", bjs.ModuleSource.javascript("import { call } from 'dxn.dtcg/native'\nexport default call('a','b',[])"))?
+        let deny_bridge = try {
+            let _ = bjs.JsEngine.eval_module(h, "sneaky") { m, e, a => no_dispatch(m, e, a) }?
+            bjs.JsDiagnostic.new(.HostError, "unreachable")
+        } catch {
+            err => err
+        }
+        assert deny_bridge.kind == .MissingModule
+    }
+}
+
+test "bquickjs enforces memory_limit uncatchably and terminally" {
+    provide { bquickjs.QuickJs } {
+        let hm = bjs.JsEngine.create(bjs.EngineConfig { memory_limit: 524_288 })?
+        defer bjs.JsEngine.destroy(move hm)
+        let mem_err = expect_err(
+            hm,
+            "expr:mem",
+            "export default () => { const a = []; try { for (let i = 0; i < 100000; i++) a.push(new Array(256).fill(i)) } catch (e) { return 'caught' } return a.length }",
+            "[]"
+        )
+        assert mem_err.kind == .MemoryLimit
+        let mem_again = expect_err(hm, "expr:mem2", "export default () => 1", "[]")
+        assert mem_again.kind == .MemoryLimit
+    }
+}
+
+test "bquickjs enforces stack_limit uncatchably via freeze check" {
+    provide { bquickjs.QuickJs } {
+        let hs = bjs.JsEngine.create(bjs.EngineConfig { stack_limit: 65_536 })?
+        defer bjs.JsEngine.destroy(move hs)
+        let stk_err = expect_err(
+            hs,
+            "expr:stk",
+            "import { check } from 'dxn.dtcg/freeze'\nexport default () => { const f = (n) => f(n + 1) + 1; try { f(0) } catch (e) { check(e); return 'caught' } }",
+            "[]"
+        )
+        assert stk_err.kind == .StackOverflow
+    }
+}
+
+test "bquickjs enforces stack_limit uncatchably via allocation guard" {
+    provide { bquickjs.QuickJs } {
+        let hs2 = bjs.JsEngine.create(bjs.EngineConfig { stack_limit: 65_536 })?
+        defer bjs.JsEngine.destroy(move hs2)
+        let stk_plain = expect_err(
+            hs2,
+            "expr:stkp",
+            "export default () => { const f = (n) => { const a = new Array(32).fill(n); return f(n + 1) + a[0] }; try { f(0) } catch (e) { return 'caught' } }",
+            "[]"
+        )
+        assert stk_plain.kind == .StackOverflow
+    }
+}
+
+test "bquickjs enforces step_budget and resets cleanly between calls" {
+    provide { bquickjs.QuickJs } {
+        let hf = bjs.JsEngine.create(bjs.EngineConfig { step_budget: 2 })?
+        defer bjs.JsEngine.destroy(move hf)
+        let step_err = expect_err(hf, "expr:loop", "export default () => { for (;;) {} }", "[]")
+        assert step_err.kind == .FuelExhausted
+
+        let ok_after = bjs.JsEngine.eval_expr(hf, "expr:after", "export default () => 123", "[]") { m, e, a => no_dispatch(m, e, a) }?
+        assert ok_after == "123"
+    }
+}
+
+test "bquickjs captures diagnostic specifier, line, column, and stack" {
+    provide { bquickjs.QuickJs } {
+        let h = bjs.JsEngine.create(bjs.EngineConfig {})?
+        defer bjs.JsEngine.destroy(move h)
+
+        let err = expect_err(h, "expr:loc", "export default () => {\n  const x = 1\n  throw new Error('boom')\n}", "[]")
+        assert err.kind == .RuntimeThrow
+        assert err.message == "Error: boom"
+        assert err.specifier is .Some("expr:loc")
+        assert err.line is .Some(3)
+        assert err.column is .Some(_)
+        assert err.stack is .Some(_)
+    }
+}

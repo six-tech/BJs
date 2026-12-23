@@ -1,0 +1,68 @@
+namespace bquickjs
+
+/// Coarse C-ABI bridge to the vendored QuickJS-NG v0.18.0 shim.
+/// Zero raw pointers cross into Blood code.
+pub extern service QuickJsAbi {
+    fn create(
+        memory_limit: u64,
+        stack_limit: u64,
+        step_budget: u64,
+        harden: i32,
+        mut err_buf: [u8],
+        mut out_err_len: u64,
+        mut out_err_kind: i32
+    ) -> u64 = "bqs_create"
+
+    fn destroy(handle: u64) -> () = "bqs_destroy"
+
+    fn register_module(
+        handle: u64,
+        spec: [u8],
+        code: [u8],
+        is_ts: i32,
+        mut err_buf: [u8],
+        mut out_err_len: u64,
+        mut out_err_kind: i32
+    ) -> i32 = "bqs_register_module"
+
+    fn register_native_module(
+        handle: u64,
+        spec: [u8],
+        names_packed: [u8],
+        mut err_buf: [u8],
+        mut out_err_len: u64,
+        mut out_err_kind: i32
+    ) -> i32 = "bqs_register_native_module"
+
+    fn eval_module_begin(handle: u64, entry: [u8]) -> i32 = "bqs_eval_module_begin"
+
+    fn eval_expr_begin(
+        handle: u64,
+        spec: [u8],
+        src: [u8],
+        args_json: [u8]
+    ) -> i32 = "bqs_eval_expr_begin"
+
+    fn eval_resume(handle: u64, ok: i32, payload: [u8]) -> i32 = "bqs_eval_resume"
+
+    fn result_len(handle: u64) -> u64 = "bqs_result_len"
+
+    fn result_copy(handle: u64, mut dst: [u8]) -> u64 = "bqs_result_copy"
+
+    fn req_len(handle: u64, field: i32) -> u64 = "bqs_req_len"
+
+    fn req_copy(handle: u64, field: i32, mut dst: [u8]) -> u64 = "bqs_req_copy"
+
+    fn diag_meta(
+        handle: u64,
+        mut out_kind: i32,
+        mut out_has_line: i32,
+        mut out_line: u32,
+        mut out_has_col: i32,
+        mut out_col: u32
+    ) -> i32 = "bqs_diag_meta"
+
+    fn diag_len(handle: u64, field: i32) -> u64 = "bqs_diag_len"
+
+    fn diag_copy(handle: u64, field: i32, mut dst: [u8]) -> u64 = "bqs_diag_copy"
+}

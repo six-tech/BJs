@@ -7,4 +7,51 @@ Package {
     deps: [
         Dep { name: "bjs" }
     ]
+    ffi: Ffi {
+        symbols: [
+            "bqs_create",
+            "bqs_destroy",
+            "bqs_register_module",
+            "bqs_register_native_module",
+            "bqs_eval_module_begin",
+            "bqs_eval_expr_begin",
+            "bqs_eval_resume",
+            "bqs_result_len",
+            "bqs_result_copy",
+            "bqs_req_len",
+            "bqs_req_copy",
+            "bqs_diag_meta",
+            "bqs_diag_len",
+            "bqs_diag_copy",
+        ]
+        common: Link {
+            c_sources: [
+                "c/bquickjs_shim.c",
+                "c/vendor/quickjs.c",
+                "c/vendor/dtoa.c",
+                "c/vendor/libregexp.c",
+                "c/vendor/libunicode.c",
+            ]
+            include_dirs: [
+                "c",
+                "c/vendor",
+            ]
+            c_flags: [
+                "-O3",
+                "-D_GNU_SOURCE",
+            ]
+        }
+        windows: Link {
+            c_flags: [
+                "-DWIN32_LEAN_AND_MEAN",
+                "-D_CRT_SECURE_NO_WARNINGS",
+            ]
+        }
+        linux: Link {
+            libs: ["m", "pthread"]
+        }
+        macos: Link {
+            libs: ["m", "pthread"]
+        }
+    }
 }

@@ -1,6 +1,0 @@
-namespace bquickjs
-
-/// Placeholder version marker until Wave 1 implements QuickJS-NG C23 FFI.
-pub fn stub_marker() -> u64 {
-    0
-}

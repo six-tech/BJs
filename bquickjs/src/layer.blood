@@ -1,0 +1,229 @@
+namespace bquickjs
+
+priv fn kind_from_i32(code: i32) -> bjs.JsDiagnosticKind {
+    match code {
+        0 => .Syntax
+        1 => .Semantic
+        2 => .TypeStrip
+        3 => .Regex
+        4 => .FuelExhausted
+        5 => .MemoryLimit
+        6 => .StackOverflow
+        7 => .RuntimeThrow
+        8 => .CyclicImport
+        9 => .MissingModule
+        10 => .CapDenied
+        _ => .HostError
+    }
+}
+
+priv fn bytes_to_str_lossy(data: [u8]) -> str {
+    std.text.from_utf8_slice(data) ?? "<invalid utf-8>"
+}
+
+priv fn zero_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0..n {
+        out.push(0)
+    }
+    out
+}
+
+priv fn read_err_buf(kind_code: i32, buf: [u8], len: u64) -> bjs.JsDiagnostic {
+    let n = std.num.min(len, buf.len())
+    let msg = bytes_to_str_lossy(buf[0..n])
+    bjs.JsDiagnostic.new(kind_from_i32(kind_code), msg)
+}
+
+priv fn read_result(handle: u64) -> str needs { QuickJsAbi } {
+    let need = QuickJsAbi.result_len(handle)
+    if need == 0 {
+        return ""
+    }
+    let buf = zero_bytes(need)
+    let copied = QuickJsAbi.result_copy(handle, mut buf.slice_mut(0, need))
+    let n = std.num.min(copied, buf.len())
+    bytes_to_str_lossy(buf.view_of()[0..n])
+}
+
+priv fn read_req_field(handle: u64, field: i32) -> str needs { QuickJsAbi } {
+    let need = QuickJsAbi.req_len(handle, field)
+    if need == 0 {
+        return ""
+    }
+    let buf = zero_bytes(need)
+    let copied = QuickJsAbi.req_copy(handle, field, mut buf.slice_mut(0, need))
+    let n = std.num.min(copied, buf.len())
+    bytes_to_str_lossy(buf.view_of()[0..n])
+}
+
+priv fn read_diag_field(handle: u64, field: i32) -> Option<str> needs { QuickJsAbi } {
+    let need = QuickJsAbi.diag_len(handle, field)
+    if need == 0 {
+        return .None
+    }
+    let buf = zero_bytes(need)
+    let copied = QuickJsAbi.diag_copy(handle, field, mut buf.slice_mut(0, need))
+    let n = std.num.min(copied, buf.len())
+    .Some(bytes_to_str_lossy(buf.view_of()[0..n]))
+}
+
+priv fn read_diagnostic(handle: u64) -> bjs.JsDiagnostic needs { QuickJsAbi } {
+    let kind_code: i32 = 7
+    let has_line: i32 = 0
+    let line_val: u32 = 0
+    let has_col: i32 = 0
+    let col_val: u32 = 0
+    let _rc = QuickJsAbi.diag_meta(handle, mut kind_code, mut has_line, mut line_val, mut has_col, mut col_val)
+    let msg = read_diag_field(handle, 0) ?? "JavaScript execution failed"
+    let spec = read_diag_field(handle, 1)
+    let stack = read_diag_field(handle, 2)
+    let line: Option<u32> = if has_line != 0 { .Some(line_val) } else { .None }
+    let col: Option<u32> = if has_col != 0 { .Some(col_val) } else { .None }
+    bjs.JsDiagnostic {
+        kind: kind_from_i32(kind_code)
+        message: msg
+        specifier: spec
+        line: line
+        column: col
+        stack: stack
+    }
+}
+
+priv fn pump_eval(
+    handle: u64,
+    initial_status: i32,
+    dispatch: (str, str, str) -> Result<str, bjs.HostError>
+) -> str needs { QuickJsAbi } fails { bjs.JsDiagnostic } {
+    loop (status: i32 = initial_status) {
+        if status == 0 {
+            return read_result(handle)
+        }
+        if status == 1 {
+            let mod_name = read_req_field(handle, 0)
+            let exp_name = read_req_field(handle, 1)
+            let args_json = read_req_field(handle, 2)
+            let next_status: i32 = match dispatch(mod_name, exp_name, args_json) {
+                .Ok(res_json) => QuickJsAbi.eval_resume(handle, 1, std.bytes.of_str(res_json).view_of())
+                .Err(err) => QuickJsAbi.eval_resume(handle, 0, std.bytes.of_str(err.message).view_of())
+            }
+            continue(next_status)
+        }
+        fail read_diagnostic(handle)
+    }
+}
+
+priv fn pack_export_names(exports: [bjs.NativeExportDesc]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..exports.len() {
+        if i > 0 {
+            out.push_byte('\n')
+        }
+        out.push_str(exports[i].name)
+    }
+    out
+}
+
+/// QuickJS-NG v0.18.0 implementation of bjs.JsEngine using a coarse C-ABI shim.
+/// Zero QuickJS internals or raw pointers escape this package.
+pub layer JsEngine.QuickJs: bjs.JsEngine needs { QuickJsAbi } {
+    fn create(cfg: bjs.EngineConfig) -> bjs.EngineHandle fails { bjs.JsDiagnostic } {
+        let err_buf = zero_bytes(512)
+        let err_len: u64 = 0
+        let err_kind: i32 = 11
+        let harden_i: i32 = if cfg.harden { 1 } else { 0 }
+        let handle = QuickJsAbi.create(
+            cfg.memory_limit,
+            cfg.stack_limit,
+            cfg.step_budget,
+            harden_i,
+            mut err_buf.slice_mut(0, 512),
+            mut err_len,
+            mut err_kind
+        )
+        if handle == 0 {
+            fail read_err_buf(err_kind, err_buf.view_of(), err_len)
+        }
+        bjs.EngineHandle.new(handle)
+    }
+
+    fn destroy(move h: bjs.EngineHandle) -> () {
+        let id = h.into_id()
+        QuickJsAbi.destroy(id)
+    }
+
+    fn register_module(h: bjs.EngineHandle, specifier: str, source: bjs.ModuleSource) -> () fails { bjs.JsDiagnostic } {
+        let err_buf = zero_bytes(512)
+        let err_len: u64 = 0
+        let err_kind: i32 = 7
+        let is_ts: i32 = match source.lang {
+            .JavaScript => 0
+            .TypeScript => 1
+        }
+        let spec_bytes = std.bytes.of_str(specifier)
+        let code_bytes = std.bytes.of_str(source.code)
+        let rc = QuickJsAbi.register_module(
+            h.id(),
+            spec_bytes.view_of(),
+            code_bytes.view_of(),
+            is_ts,
+            mut err_buf.slice_mut(0, 512),
+            mut err_len,
+            mut err_kind
+        )
+        if rc != 0 {
+            fail read_err_buf(err_kind, err_buf.view_of(), err_len)
+        }
+    }
+
+    fn register_native_module(h: bjs.EngineHandle, specifier: str, exports: [bjs.NativeExportDesc]) -> () fails { bjs.JsDiagnostic } {
+        let err_buf = zero_bytes(512)
+        let err_len: u64 = 0
+        let err_kind: i32 = 7
+        let spec_bytes = std.bytes.of_str(specifier)
+        let packed = pack_export_names(exports)
+        let rc = QuickJsAbi.register_native_module(
+            h.id(),
+            spec_bytes.view_of(),
+            packed.view_of(),
+            mut err_buf.slice_mut(0, 512),
+            mut err_len,
+            mut err_kind
+        )
+        if rc != 0 {
+            fail read_err_buf(err_kind, err_buf.view_of(), err_len)
+        }
+    }
+
+    fn eval_module(
+        h: bjs.EngineHandle,
+        entry: str,
+        dispatch: (str, str, str) -> Result<str, bjs.HostError>
+    ) -> str fails { bjs.JsDiagnostic } {
+        let entry_bytes = std.bytes.of_str(entry)
+        let status = QuickJsAbi.eval_module_begin(h.id(), entry_bytes.view_of())
+        pump_eval(h.id(), status, dispatch)?
+    }
+
+    fn eval_expr(
+        h: bjs.EngineHandle,
+        wrapper_spec: str,
+        wrapper_src: str,
+        args_json: str,
+        dispatch: (str, str, str) -> Result<str, bjs.HostError>
+    ) -> str fails { bjs.JsDiagnostic } {
+        let spec_bytes = std.bytes.of_str(wrapper_spec)
+        let src_bytes = std.bytes.of_str(wrapper_src)
+        let args_bytes = std.bytes.of_str(args_json)
+        let status = QuickJsAbi.eval_expr_begin(
+            h.id(),
+            spec_bytes.view_of(),
+            src_bytes.view_of(),
+            args_bytes.view_of()
+        )
+        pump_eval(h.id(), status, dispatch)?
+    }
+}
+
+/// Convenience bundle wiring QuickJsAbi and JsEngine.QuickJs together.
+pub bundle QuickJs = { QuickJsAbi, JsEngine.QuickJs }
