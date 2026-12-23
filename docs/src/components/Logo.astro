@@ -1,0 +1,8 @@
+---
+export interface Props { class?: string }
+const { class: className = 'site-nav__logo' } = Astro.props;
+---
+<svg class={className} viewBox="0 0 32 32" aria-hidden="true">
+  <rect class="logo-tile" x="0.5" y="0.5" width="31" height="31" rx="6" />
+  <path class="logo-d" d="M16 6l10 10-10 10L6 16z" />
+</svg>

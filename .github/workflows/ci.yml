@@ -54,7 +54,14 @@ jobs:
         run: cargo build --release --manifest-path boxc/native/Cargo.toml
 
       - name: Check, lint, and test (release)
+        shell: bash
         run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            export LD_LIBRARY_PATH="${PWD}/boxc/native/target/release${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          elif [ "${RUNNER_OS}" = "macOS" ]; then
+            export DYLD_LIBRARY_PATH="${PWD}/boxc/native/target/release${DYLD_LIBRARY_PATH:+:${DYLD_LIBRARY_PATH}}"
+          fi
           blood --version
           blood check bjs
           blood lint bjs
