@@ -145,7 +145,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $objs += $o
           }
-          & $clang -shared -o stage/bquickjs/bquickjs_shim.dll -Wl,/implib:stage/bquickjs/bquickjs_shim.dll.lib @objs
+          & $clang -shared -o stage/bquickjs/bquickjs_shim.dll "-Wl,/implib:stage/bquickjs/bquickjs_shim.dll.lib" @objs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $staticObjs = @()
           foreach ($s in $srcs) {
