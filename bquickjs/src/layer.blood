@@ -136,6 +136,7 @@ pub layer JsEngine.QuickJs: bjs.JsEngine needs { QuickJsAbi } {
             cfg.memory_limit,
             cfg.stack_limit,
             cfg.step_budget,
+            cfg.max_result_nodes,
             harden_i,
             mut err_buf.slice_mut(0, 512),
             mut err_len,

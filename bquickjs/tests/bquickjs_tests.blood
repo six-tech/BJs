@@ -294,3 +294,196 @@ test "bquickjs captures diagnostic specifier, line, column, and stack" {
         assert err.stack is .Some(_)
     }
 }
+
+test "bquickjs enforces step_budget and stack_limit during result conversion getters" {
+    provide { bquickjs.QuickJs } {
+        let hf = bjs.JsEngine.create(bjs.EngineConfig { step_budget: 2 })?
+        defer bjs.JsEngine.destroy(move hf)
+
+        let expr_getter = expect_err(hf, "expr:getter_loop", "export default () => ({ get x() { for (;;) {} } })", "[]")
+        assert expr_getter.kind == .FuelExhausted
+
+        // Engine stays usable after a step_budget trip during conversion.
+        let ok_after = bjs.JsEngine.eval_expr(hf, "expr:getter_after", "export default () => 7", "[]") { m, e, a => no_dispatch(m, e, a) }?
+        assert ok_after == "7"
+
+        // Same guard holds across eval_module default-export conversion.
+        bjs.JsEngine.register_module(hf, "./getter_mod.js", bjs.ModuleSource.javascript("export default { get x() { for (;;) {} } }"))?
+        let mod_getter = try {
+            let _ = bjs.JsEngine.eval_module(hf, "./getter_mod.js") { m, e, a => no_dispatch(m, e, a) }?
+            bjs.JsDiagnostic.new(.HostError, "unreachable")
+        } catch {
+            err => err
+        }
+        assert mod_getter.kind == .FuelExhausted
+
+        // Stack overflow thrown inside a property getter trips StackOverflow.
+        let hs = bjs.JsEngine.create(bjs.EngineConfig { stack_limit: 65_536 })?
+        defer bjs.JsEngine.destroy(move hs)
+        let getter_stk = expect_err(
+            hs,
+            "expr:getter_stk",
+            "export default () => ({ get x() { const f = (n) => f(n + 1) + 1; return f(0) } })",
+            "[]"
+        )
+        assert getter_stk.kind == .StackOverflow
+    }
+}
+
+test "bquickjs rejects memory_limit zero cleanly with MemoryLimit" {
+    provide { bquickjs.QuickJs } {
+        let res: Result<u64, bjs.JsDiagnostic> = try {
+            let h = bjs.JsEngine.create(bjs.EngineConfig { memory_limit: 0 })?
+            let id = h.id()
+            bjs.JsEngine.destroy(move h)
+            .Ok(id)
+        } catch {
+            err => .Err(err)
+        }
+        let .Err(diag) = res else {
+            assert false
+            return
+        }
+        assert diag.kind == .MemoryLimit
+    }
+}
+
+test "bquickjs enforces max_result_nodes and memory_limit on shared-reference DAGs" {
+    provide { bquickjs.QuickJs } {
+        // Default max_result_nodes (4_000_000) stops a depth-25 DAG cleanly without OOM or hang.
+        let h = bjs.JsEngine.create(bjs.EngineConfig {})?
+        defer bjs.JsEngine.destroy(move h)
+
+        let dag_err = expect_err(
+            h,
+            "expr:dag25",
+            "export default () => { let a = [0, 0]; for (let i = 0; i < 25; i++) a = [a, a]; return a }",
+            "[]"
+        )
+        assert dag_err.kind == .RuntimeThrow
+        assert dag_err.message.contains("maximum value nodes")
+
+        // Value-node failure is non-terminal: subsequent evaluation succeeds cleanly.
+        let after = bjs.JsEngine.eval_expr(h, "expr:dag_after", "export default () => [1, 2]", "[]") { m, e, a => no_dispatch(m, e, a) }?
+        assert after == "[1,2]"
+
+        // Custom small max_result_nodes cap is respected exactly.
+        let h_small = bjs.JsEngine.create(bjs.EngineConfig { max_result_nodes: 5 })?
+        defer bjs.JsEngine.destroy(move h_small)
+        let ok_5 = bjs.JsEngine.eval_expr(h_small, "expr:n5", "export default () => [1, 2, 3, 4]", "[]") { m, e, a => no_dispatch(m, e, a) }?
+        assert ok_5 == "[1,2,3,4]"
+        let fail_6 = expect_err(h_small, "expr:n6", "export default () => [1, 2, 3, 4, 5]", "[]")
+        assert fail_6.kind == .RuntimeThrow
+        assert fail_6.message.contains("maximum value nodes")
+
+        // Large serialized string DAG cannot bypass memory_limit even with few nodes.
+        let h_mem = bjs.JsEngine.create(bjs.EngineConfig { memory_limit: 2_097_152 })?
+        defer bjs.JsEngine.destroy(move h_mem)
+        let str_dag = expect_err(
+            h_mem,
+            "expr:str_dag",
+            "export default () => { const s = 'x'.repeat(8192); let a = [s, s]; for (let i = 0; i < 10; i++) a = [a, a]; return a }",
+            "[]"
+        )
+        assert str_dag.kind == .MemoryLimit
+    }
+}
+
+test "bquickjs formats plain thrown objects, symbols, circular objects, and Error subclasses" {
+    provide { bquickjs.QuickJs } {
+        let h = bjs.JsEngine.create(bjs.EngineConfig { step_budget: 4 })?
+        defer bjs.JsEngine.destroy(move h)
+
+        let e_obj = expect_err(h, "expr:throw_obj", "export default () => { throw { a: 1 } }", "[]")
+        assert e_obj.kind == .RuntimeThrow
+        assert e_obj.message == "uncaught exception: {\"a\":1}"
+
+        let e_like = expect_err(h, "expr:throw_like", "export default () => { throw { name: 'Foo', message: 'bar' } }", "[]")
+        assert e_like.kind == .RuntimeThrow
+        assert e_like.message == "uncaught exception: {\"name\":\"Foo\",\"message\":\"bar\"}"
+
+        let e_arr = expect_err(h, "expr:throw_arr", "export default () => { throw [1, 2] }", "[]")
+        assert e_arr.kind == .RuntimeThrow
+        assert e_arr.message == "uncaught exception: [1,2]"
+
+        let e_str = expect_err(h, "expr:throw_str", "export default () => { throw 'plain text' }", "[]")
+        assert e_str.kind == .RuntimeThrow
+        assert e_str.message == "uncaught exception: plain text"
+
+        let e_sym = expect_err(h, "expr:throw_sym", "export default () => { throw Symbol('x') }", "[]")
+        assert e_sym.kind == .RuntimeThrow
+        assert e_sym.message == "uncaught exception: Symbol"
+
+        // Circular object clears JSON.stringify exception and falls back cleanly.
+        let e_circ = expect_err(h, "expr:throw_circ", "export default () => { const o = {}; o.self = o; throw o }", "[]")
+        assert e_circ.kind == .RuntimeThrow
+        assert e_circ.message == "uncaught exception: [object Object]"
+
+        // Custom Error subclass preserves name/message without "uncaught exception: ".
+        let e_sub = expect_err(
+            h,
+            "expr:throw_sub",
+            "export default () => { class Custom extends Error { constructor(m) { super(m); this.name = 'DOMException' } } throw new Custom('denied') }",
+            "[]"
+        )
+        assert e_sub.kind == .RuntimeThrow
+        assert e_sub.message == "DOMException: denied"
+
+        // Throwing an object whose toJSON loops forever still trips step_budget.
+        let e_tojson = expect_err(h, "expr:throw_tojson", "export default () => { throw { toJSON() { for (;;) {} } } }", "[]")
+        assert e_tojson.kind == .FuelExhausted
+
+        // No dangling exception left on ctx after Symbol / circular / toJSON throws.
+        let ok = bjs.JsEngine.eval_expr(h, "expr:after_throws", "export default () => 99", "[]") { m, e, a => no_dispatch(m, e, a) }?
+        assert ok == "99"
+    }
+}
+
+test "bquickjs isolates coexisting host and document modules and treats leading slash as relative" {
+    provide { bquickjs.QuickJs } {
+        let h = bjs.JsEngine.create(bjs.EngineConfig {})?
+        defer bjs.JsEngine.destroy(move h)
+
+        // Coexisting bare host module "a.js" and document module "./a.js".
+        bjs.JsEngine.register_module(h, "a.js", bjs.ModuleSource.javascript("export const who = 'host'"))?
+        bjs.JsEngine.register_module(h, "./a.js", bjs.ModuleSource.javascript("export const who = 'doc'"))?
+
+        // Document module importing both "./a.js" and bare "a.js" gets each distinctly.
+        bjs.JsEngine.register_module(
+            h,
+            "./entry.js",
+            bjs.ModuleSource.javascript("import { who as docWho } from './a.js'\nimport { who as hostWho } from 'a.js'\nexport default { docWho, hostWho }")
+        )?
+        let both = bjs.JsEngine.eval_module(h, "./entry.js") { m, e, a => no_dispatch(m, e, a) }?
+        assert both == "{\"docWho\":\"doc\",\"hostWho\":\"host\"}"
+
+        // Synthetic loader without "./" prefix importing "./a.js" resolves to document "./a.js", NOT host "a.js".
+        bjs.JsEngine.register_module(
+            h,
+            "__bdtcg_load_test",
+            bjs.ModuleSource.javascript("import { who } from './a.js'\nexport default who")
+        )?
+        let via_loader = bjs.JsEngine.eval_module(h, "__bdtcg_load_test") { m, e, a => no_dispatch(m, e, a) }?
+        assert via_loader == "\"doc\""
+
+        // Leading "/" is treated as relative/non-bare: native registration rejects it.
+        let slash_nat = try {
+            bjs.JsEngine.register_native_module(h, "/abs.js", [bjs.NativeExportDesc.new("f", .Some(0))])?
+            bjs.JsDiagnostic.new(.HostError, "unreachable")
+        } catch {
+            err => err
+        }
+        assert slash_nat.kind == .RuntimeThrow
+        assert slash_nat.message.contains("bare specifier")
+
+        // Importing "/a.js" does not resolve to bare host module "a.js" or document "./a.js".
+        bjs.JsEngine.register_module(h, "./slash_import.js", bjs.ModuleSource.javascript("import { who } from '/a.js'\nexport default who"))?
+        let slash_imp = try {
+            let _ = bjs.JsEngine.eval_module(h, "./slash_import.js") { m, e, a => no_dispatch(m, e, a) }?
+            bjs.JsDiagnostic.new(.HostError, "unreachable")
+        } catch {
+            err => err
+        }
+        assert slash_imp.kind == .MissingModule
+    }
+}

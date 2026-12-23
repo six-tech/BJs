@@ -7,6 +7,7 @@ pub struct EngineConfig {
     pub stack_limit: u64 = 524_288
     pub step_budget: u64 = 1_000_000
     pub harden: bool = true
+    pub max_result_nodes: u64 = 4_000_000
 }
 
 /// Opaque, must-consume handle identifying an engine instance owned by a JsEngine layer.

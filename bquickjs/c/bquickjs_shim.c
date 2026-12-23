@@ -233,6 +233,7 @@ typedef struct BqsGuard {
 typedef struct BqsEngine {
     BqsGuard guard;
     bool harden;
+    size_t max_result_nodes;
 
     JSRuntime *rt;
     JSContext *ctx;
@@ -638,7 +639,7 @@ static bool bqs_guard_admit(BqsGuard *g, size_t size) {
             bqs_guard_trip(g, BQS_TRIP_STACK);
         }
     }
-    if (g->enforcing && g->memory_limit > 0) {
+    if (g->enforcing) {
         if (size > g->memory_limit || g->used > g->memory_limit - size) {
             bqs_guard_trip(g, BQS_TRIP_MEMORY);
             return false;
@@ -895,7 +896,9 @@ static BqsModule *bqs_find_module(BqsEngine *vm, const char *spec) {
 }
 
 static bool bqs_is_relative(const char *s) {
-    return (s[0] == '.' && s[1] == '/') || (s[0] == '.' && s[1] == '.' && s[2] == '/');
+    return (s[0] == '.' && s[1] == '/') ||
+           (s[0] == '.' && s[1] == '.' && s[2] == '/') ||
+           (s[0] == '/');
 }
 
 static bool bqs_normalize_relative(const char *base, const char *rel, BqsBuf *out) {
@@ -998,15 +1001,21 @@ static char *bqs_module_normalize(JSContext *ctx, const char *base_name, const c
         JS_ThrowReferenceError(ctx, "unknown module `%s`", name);
         return NULL;
     }
+    if (name[0] == '/') {
+        if (bqs_find_module(vm, name)) {
+            return js_strdup(ctx, name);
+        }
+        JS_ThrowReferenceError(ctx, "unknown module `%s`", name);
+        return NULL;
+    }
     BqsBuf norm = { 0 };
     if (base_name && bqs_normalize_relative(base_name, name, &norm)) {
-        if (bqs_find_module(vm, norm.data)) {
-            char *res = js_strdup(ctx, norm.data);
-            bqs_buf_free(&norm);
-            return res;
-        }
-        /* Also try with/without leading "./" in case caller registered either form. */
         if (norm.len > 2 && norm.data[0] == '.' && norm.data[1] == '/') {
+            if (bqs_find_module(vm, norm.data)) {
+                char *res = js_strdup(ctx, norm.data);
+                bqs_buf_free(&norm);
+                return res;
+            }
             if (bqs_find_module(vm, norm.data + 2)) {
                 char *res = js_strdup(ctx, norm.data + 2);
                 bqs_buf_free(&norm);
@@ -1023,6 +1032,11 @@ static char *bqs_module_normalize(JSContext *ctx, const char *base_name, const c
                 return res;
             }
             bqs_buf_free(&alt);
+            if (bqs_find_module(vm, norm.data)) {
+                char *res = js_strdup(ctx, norm.data);
+                bqs_buf_free(&norm);
+                return res;
+            }
         }
     }
     bqs_buf_free(&norm);
@@ -1091,7 +1105,15 @@ static bool bqs_is_stack_overflow_value(BqsEngine *vm, JSContext *ctx, JSValueCo
     }
     if (JS_IsObject(val)) {
         JSValue name_v = JS_GetPropertyStr(ctx, val, "name");
+        if (JS_IsException(name_v)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            name_v = JS_UNDEFINED;
+        }
         JSValue msg_v = JS_GetPropertyStr(ctx, val, "message");
+        if (JS_IsException(msg_v)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            msg_v = JS_UNDEFINED;
+        }
         const char *name = JS_IsString(name_v) ? JS_ToCString(ctx, name_v) : NULL;
         const char *msg = JS_IsString(msg_v) ? JS_ToCString(ctx, msg_v) : NULL;
         bool match = false;
@@ -1203,31 +1225,45 @@ static void bqs_capture_exception(BqsEngine *vm, JSContext *ctx, JSValue exc) {
     if (bqs_is_stack_overflow_value(vm, ctx, exc)) {
         bqs_guard_trip(&vm->guard, BQS_TRIP_STACK);
     }
-    int trip = bqs_guard_end(vm);
-    if (trip != BQS_TRIP_NONE) {
+    if (vm->guard.tripped != BQS_TRIP_NONE || vm->guard.steps_tripped) {
+        int trip = bqs_guard_end(vm);
         JS_FreeValue(ctx, exc);
+        if (JS_HasException(ctx)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
         bqs_set_trip_diag(vm, trip);
         return;
     }
-    if (JS_IsError(exc) || JS_IsObject(exc)) {
+    if (JS_IsError(exc)) {
         JSValue name_v = JS_GetPropertyStr(ctx, exc, "name");
+        if (JS_IsException(name_v)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            name_v = JS_UNDEFINED;
+        }
         JSValue msg_v = JS_GetPropertyStr(ctx, exc, "message");
+        if (JS_IsException(msg_v)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            msg_v = JS_UNDEFINED;
+        }
         JSValue stack_v = JS_GetPropertyStr(ctx, exc, "stack");
+        if (JS_IsException(stack_v)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            stack_v = JS_UNDEFINED;
+        }
         const char *name = JS_IsString(name_v) ? JS_ToCString(ctx, name_v) : NULL;
         const char *msg = JS_IsString(msg_v) ? JS_ToCString(ctx, msg_v) : NULL;
         const char *stack = JS_IsString(stack_v) ? JS_ToCString(ctx, stack_v) : NULL;
-        if (name && msg && msg[0] != '\0') {
-            bqs_buf_append_cstr(&vm->diag_message, name);
+        const char *eff_name = name ? name : "Error";
+        if (eff_name[0] != '\0' && msg && msg[0] != '\0') {
+            bqs_buf_append_cstr(&vm->diag_message, eff_name);
             bqs_buf_append_cstr(&vm->diag_message, ": ");
             bqs_buf_append_cstr(&vm->diag_message, msg);
         } else if (msg && msg[0] != '\0') {
             bqs_buf_set_cstr(&vm->diag_message, msg);
-        } else if (name && name[0] != '\0') {
-            bqs_buf_set_cstr(&vm->diag_message, name);
+        } else if (eff_name[0] != '\0') {
+            bqs_buf_set_cstr(&vm->diag_message, eff_name);
         } else {
-            const char *s = JS_ToCString(ctx, exc);
-            bqs_buf_set_cstr(&vm->diag_message, s ? s : "Error");
-            if (s) JS_FreeCString(ctx, s);
+            bqs_buf_set_cstr(&vm->diag_message, "Error");
         }
         if (stack && stack[0] != '\0') {
             bqs_buf_set_cstr(&vm->diag_stack, stack);
@@ -1235,8 +1271,20 @@ static void bqs_capture_exception(BqsEngine *vm, JSContext *ctx, JSValue exc) {
         }
         if (!vm->diag_has_line) {
             JSValue ln_v = JS_GetPropertyStr(ctx, exc, "lineNumber");
+            if (JS_IsException(ln_v)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                ln_v = JS_UNDEFINED;
+            }
             JSValue col_v = JS_GetPropertyStr(ctx, exc, "columnNumber");
+            if (JS_IsException(col_v)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                col_v = JS_UNDEFINED;
+            }
             JSValue fn_v = JS_GetPropertyStr(ctx, exc, "fileName");
+            if (JS_IsException(fn_v)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+                fn_v = JS_UNDEFINED;
+            }
             int64_t ln = 0, cl = 0;
             if (JS_IsNumber(ln_v) && JS_ToInt64(ctx, &ln, ln_v) == 0 && ln > 0) {
                 vm->diag_has_line = true;
@@ -1274,14 +1322,63 @@ static void bqs_capture_exception(BqsEngine *vm, JSContext *ctx, JSValue exc) {
         JS_FreeValue(ctx, name_v);
         JS_FreeValue(ctx, msg_v);
         JS_FreeValue(ctx, stack_v);
-    } else {
+    } else if (JS_IsSymbol(exc)) {
+        bqs_buf_set_cstr(&vm->diag_message, "uncaught exception: Symbol");
+        vm->diag_kind = BQS_DIAG_RUNTIME_THROW;
+    } else if (JS_IsString(exc)) {
         const char *s = JS_ToCString(ctx, exc);
         bqs_buf_append_cstr(&vm->diag_message, "uncaught exception: ");
-        bqs_buf_append_cstr(&vm->diag_message, s ? s : "unknown");
-        if (s) JS_FreeCString(ctx, s);
+        if (s) {
+            bqs_buf_append_cstr(&vm->diag_message, s);
+            JS_FreeCString(ctx, s);
+        } else {
+            if (JS_HasException(ctx)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            }
+            bqs_buf_append_cstr(&vm->diag_message, "String");
+        }
+        vm->diag_kind = BQS_DIAG_RUNTIME_THROW;
+    } else {
+        bqs_buf_append_cstr(&vm->diag_message, "uncaught exception: ");
+        bool formatted = false;
+        JSValue json = JS_JSONStringify(ctx, exc, JS_UNDEFINED, JS_UNDEFINED);
+        if (JS_IsException(json)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        } else if (JS_IsString(json)) {
+            const char *js = JS_ToCString(ctx, json);
+            if (js) {
+                bqs_buf_append_cstr(&vm->diag_message, js);
+                JS_FreeCString(ctx, js);
+                formatted = true;
+            } else if (JS_HasException(ctx)) {
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            }
+            JS_FreeValue(ctx, json);
+        } else {
+            JS_FreeValue(ctx, json);
+        }
+        if (!formatted) {
+            const char *s = JS_ToCString(ctx, exc);
+            if (s) {
+                bqs_buf_append_cstr(&vm->diag_message, s);
+                JS_FreeCString(ctx, s);
+            } else {
+                if (JS_HasException(ctx)) {
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                }
+                bqs_buf_append_cstr(&vm->diag_message, JS_IsObject(exc) ? "Object" : "unknown");
+            }
+        }
         vm->diag_kind = BQS_DIAG_RUNTIME_THROW;
     }
     JS_FreeValue(ctx, exc);
+    if (JS_HasException(ctx)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    int trip = bqs_guard_end(vm);
+    if (trip != BQS_TRIP_NONE) {
+        bqs_set_trip_diag(vm, trip);
+    }
 }
 
 /* ---------- Coroutine Ping-Pong ---------- */
@@ -1419,11 +1516,42 @@ static bool bqs_convert_invalid(BqsEngine *vm, const char *what, const BqsBuf *l
     return false;
 }
 
+static bool bqs_convert_append(BqsEngine *vm, BqsBuf *out, const char *src, size_t len) {
+    if (vm->guard.enforcing) {
+        if (len > vm->guard.memory_limit || out->len > vm->guard.memory_limit - len) {
+            bqs_guard_trip(&vm->guard, BQS_TRIP_MEMORY);
+            bqs_set_trip_diag(vm, BQS_TRIP_MEMORY);
+            return false;
+        }
+    }
+    if (!bqs_buf_append_bytes(out, src, len)) {
+        bqs_guard_trip(&vm->guard, BQS_TRIP_MEMORY);
+        bqs_set_trip_diag(vm, BQS_TRIP_MEMORY);
+        return false;
+    }
+    return true;
+}
+
+static bool bqs_convert_append_json_str(BqsEngine *vm, BqsBuf *out, const char *s, size_t len) {
+    if (!bqs_buf_append_json_str(out, s, len)) {
+        bqs_guard_trip(&vm->guard, BQS_TRIP_MEMORY);
+        bqs_set_trip_diag(vm, BQS_TRIP_MEMORY);
+        return false;
+    }
+    if (vm->guard.enforcing && out->len > vm->guard.memory_limit) {
+        bqs_guard_trip(&vm->guard, BQS_TRIP_MEMORY);
+        bqs_set_trip_diag(vm, BQS_TRIP_MEMORY);
+        return false;
+    }
+    return true;
+}
+
 static bool bqs_convert_value(
     BqsEngine *vm,
     JSContext *ctx,
     JSValueConst val,
     int depth,
+    size_t *nodes,
     BqsBuf *loc,
     BqsBuf *out) {
     if (depth > BQS_MAX_VALUE_DEPTH) {
@@ -1432,21 +1560,33 @@ static bool bqs_convert_value(
         bqs_buf_set_cstr(&vm->diag_message, "result exceeds maximum value depth");
         return false;
     }
+    (*nodes)++;
+    if (*nodes > vm->max_result_nodes) {
+        bqs_diag_clear(vm);
+        vm->diag_kind = BQS_DIAG_RUNTIME_THROW;
+        bqs_buf_set_cstr(&vm->diag_message, "result exceeds maximum value nodes");
+        return false;
+    }
+    if (vm->guard.enforcing && out->len > vm->guard.memory_limit) {
+        bqs_guard_trip(&vm->guard, BQS_TRIP_MEMORY);
+        bqs_set_trip_diag(vm, BQS_TRIP_MEMORY);
+        return false;
+    }
     if (JS_IsNull(val)) {
-        return bqs_buf_append_bytes(out, "null", 4);
+        return bqs_convert_append(vm, out, "null", 4);
     }
     if (JS_IsUndefined(val)) {
         return bqs_convert_invalid(vm, "undefined", loc);
     }
     if (JS_IsBool(val)) {
         int b = JS_ToBool(ctx, val);
-        return b ? bqs_buf_append_bytes(out, "true", 4) : bqs_buf_append_bytes(out, "false", 5);
+        return b ? bqs_convert_append(vm, out, "true", 4) : bqs_convert_append(vm, out, "false", 5);
     }
     int tag = JS_VALUE_GET_TAG(val);
     if (tag == JS_TAG_INT) {
         char num[32];
         int n = snprintf(num, sizeof(num), "%d", JS_VALUE_GET_INT(val));
-        return bqs_buf_append_bytes(out, num, (size_t)n);
+        return bqs_convert_append(vm, out, num, (size_t)n);
     }
     if (JS_TAG_IS_FLOAT64(tag)) {
         double d = JS_VALUE_GET_FLOAT64(val);
@@ -1460,7 +1600,7 @@ static bool bqs_convert_value(
             int64_t iv = (int64_t)d;
             char num[32];
             int n = snprintf(num, sizeof(num), "%lld", (long long)iv);
-            return bqs_buf_append_bytes(out, num, (size_t)n);
+            return bqs_convert_append(vm, out, num, (size_t)n);
         }
         JSValue s = JS_JSONStringify(ctx, val, JS_UNDEFINED, JS_UNDEFINED);
         if (JS_IsException(s)) {
@@ -1469,8 +1609,13 @@ static bool bqs_convert_value(
         }
         size_t slen = 0;
         const char *cs = JS_ToCStringLen(ctx, &slen, s);
-        bool ok = cs && bqs_buf_append_bytes(out, cs, slen);
-        if (cs) JS_FreeCString(ctx, cs);
+        if (!cs) {
+            JS_FreeValue(ctx, s);
+            bqs_capture_exception(vm, ctx, JS_GetException(ctx));
+            return false;
+        }
+        bool ok = bqs_convert_append(vm, out, cs, slen);
+        JS_FreeCString(ctx, cs);
         JS_FreeValue(ctx, s);
         return ok;
     }
@@ -1482,8 +1627,13 @@ static bool bqs_convert_value(
         }
         size_t slen = 0;
         const char *cs = JS_ToCStringLen(ctx, &slen, s);
-        bool ok = cs && bqs_buf_append_bytes(out, cs, slen);
-        if (cs) JS_FreeCString(ctx, cs);
+        if (!cs) {
+            JS_FreeValue(ctx, s);
+            bqs_capture_exception(vm, ctx, JS_GetException(ctx));
+            return false;
+        }
+        bool ok = bqs_convert_append(vm, out, cs, slen);
+        JS_FreeCString(ctx, cs);
         JS_FreeValue(ctx, s);
         return ok;
     }
@@ -1506,9 +1656,9 @@ static bool bqs_convert_value(
             return false;
         }
         JS_FreeValue(ctx, len_v);
-        bqs_buf_append_bytes(out, "[", 1);
+        if (!bqs_convert_append(vm, out, "[", 1)) return false;
         for (int64_t i = 0; i < len; i++) {
-            if (i > 0) bqs_buf_append_bytes(out, ",", 1);
+            if (i > 0 && !bqs_convert_append(vm, out, ",", 1)) return false;
             JSValue item = JS_GetPropertyUint32(ctx, val, (uint32_t)i);
             if (JS_IsException(item)) {
                 bqs_capture_exception(vm, ctx, JS_GetException(ctx));
@@ -1517,13 +1667,13 @@ static bool bqs_convert_value(
             char idxbuf[32];
             int n = snprintf(idxbuf, sizeof(idxbuf), "[%lld]", (long long)i);
             bqs_buf_append_bytes(loc, idxbuf, (size_t)n);
-            bool ok = bqs_convert_value(vm, ctx, item, depth + 1, loc, out);
+            bool ok = bqs_convert_value(vm, ctx, item, depth + 1, nodes, loc, out);
             loc->len = saved_loc;
             if (loc->data) loc->data[saved_loc] = '\0';
             JS_FreeValue(ctx, item);
             if (!ok) return false;
         }
-        return bqs_buf_append_bytes(out, "]", 1);
+        return bqs_convert_append(vm, out, "]", 1);
     }
     if (!JS_IsObject(val)) {
         return bqs_convert_invalid(vm, "a non-JSON value", loc);
@@ -1544,9 +1694,15 @@ static bool bqs_convert_value(
         bqs_capture_exception(vm, ctx, JS_GetException(ctx));
         return false;
     }
-    bqs_buf_append_bytes(out, "{", 1);
+    if (!bqs_convert_append(vm, out, "{", 1)) {
+        JS_FreePropertyEnum(ctx, tab, count);
+        return false;
+    }
     for (uint32_t i = 0; i < count; i++) {
-        if (i > 0) bqs_buf_append_bytes(out, ",", 1);
+        if (i > 0 && !bqs_convert_append(vm, out, ",", 1)) {
+            JS_FreePropertyEnum(ctx, tab, count);
+            return false;
+        }
         size_t klen = 0;
         const char *key = JS_AtomToCStringLen(ctx, &klen, tab[i].atom);
         if (!key) {
@@ -1554,8 +1710,12 @@ static bool bqs_convert_value(
             bqs_capture_exception(vm, ctx, JS_GetException(ctx));
             return false;
         }
-        bqs_buf_append_json_str(out, key, klen);
-        bqs_buf_append_bytes(out, ":", 1);
+        if (!bqs_convert_append_json_str(vm, out, key, klen) ||
+            !bqs_convert_append(vm, out, ":", 1)) {
+            JS_FreeCString(ctx, key);
+            JS_FreePropertyEnum(ctx, tab, count);
+            return false;
+        }
         if (loc->len > 0) bqs_buf_append_bytes(loc, ".", 1);
         bqs_buf_append_bytes(loc, key, klen);
         JS_FreeCString(ctx, key);
@@ -1565,7 +1725,7 @@ static bool bqs_convert_value(
             bqs_capture_exception(vm, ctx, JS_GetException(ctx));
             return false;
         }
-        bool ok = bqs_convert_value(vm, ctx, item, depth + 1, loc, out);
+        bool ok = bqs_convert_value(vm, ctx, item, depth + 1, nodes, loc, out);
         loc->len = saved_loc;
         if (loc->data) loc->data[saved_loc] = '\0';
         JS_FreeValue(ctx, item);
@@ -1575,7 +1735,7 @@ static bool bqs_convert_value(
         }
     }
     JS_FreePropertyEnum(ctx, tab, count);
-    return bqs_buf_append_bytes(out, "}", 1);
+    return bqs_convert_append(vm, out, "}", 1);
 }
 
 /* ---------- Worker Operations (always run on JS fiber/thread) ---------- */
@@ -1702,7 +1862,7 @@ static void bqs_do_setup(BqsEngine *vm) {
 
     JS_SetMaxStackSize(rt, vm->guard.stack_limit);
     vm->guard.enforcing = true;
-    if (vm->guard.memory_limit > 0 && vm->guard.used > vm->guard.memory_limit) {
+    if (vm->guard.used > vm->guard.memory_limit) {
         bqs_guard_trip(&vm->guard, BQS_TRIP_MEMORY);
         bqs_set_trip_diag(vm, BQS_TRIP_MEMORY);
         vm->status = BQS_STATUS_ERR;
@@ -1797,8 +1957,8 @@ static void bqs_do_eval_module(BqsEngine *vm) {
         }
     }
 
-    int trip = bqs_guard_end(vm);
-    if (trip != BQS_TRIP_NONE) {
+    if (vm->guard.tripped != BQS_TRIP_NONE || vm->guard.steps_tripped) {
+        int trip = bqs_guard_end(vm);
         bqs_set_trip_diag(vm, trip);
         vm->status = BQS_STATUS_ERR;
         return;
@@ -1812,6 +1972,13 @@ static void bqs_do_eval_module(BqsEngine *vm) {
     }
     JSAtom def_atom = JS_NewAtom(ctx, "default");
     int has_def = JS_HasProperty(ctx, ns, def_atom);
+    if (has_def < 0) {
+        JS_FreeAtom(ctx, def_atom);
+        JS_FreeValue(ctx, ns);
+        bqs_capture_exception(vm, ctx, JS_GetException(ctx));
+        vm->status = BQS_STATUS_ERR;
+        return;
+    }
     if (has_def > 0) {
         JSValue def_val = JS_GetProperty(ctx, ns, def_atom);
         JS_FreeAtom(ctx, def_atom);
@@ -1823,19 +1990,44 @@ static void bqs_do_eval_module(BqsEngine *vm) {
         }
         if (JS_IsUndefined(def_val)) {
             JS_FreeValue(ctx, def_val);
+            int trip = bqs_guard_end(vm);
+            if (trip != BQS_TRIP_NONE) {
+                bqs_set_trip_diag(vm, trip);
+                vm->status = BQS_STATUS_ERR;
+                return;
+            }
             bqs_buf_set_cstr(&vm->out_buf, "null");
             vm->status = BQS_STATUS_OK;
             return;
         }
         BqsBuf loc = { 0 };
-        bool ok = bqs_convert_value(vm, ctx, def_val, 1, &loc, &vm->out_buf);
+        size_t nodes = 0;
+        bool ok = bqs_convert_value(vm, ctx, def_val, 1, &nodes, &loc, &vm->out_buf);
         bqs_buf_free(&loc);
         JS_FreeValue(ctx, def_val);
-        vm->status = ok ? BQS_STATUS_OK : BQS_STATUS_ERR;
+        int trip = bqs_guard_end(vm);
+        if (trip != BQS_TRIP_NONE) {
+            bqs_buf_clear(&vm->out_buf);
+            bqs_set_trip_diag(vm, trip);
+            vm->status = BQS_STATUS_ERR;
+            return;
+        }
+        if (!ok) {
+            bqs_buf_clear(&vm->out_buf);
+            vm->status = BQS_STATUS_ERR;
+            return;
+        }
+        vm->status = BQS_STATUS_OK;
         return;
     }
     JS_FreeAtom(ctx, def_atom);
     JS_FreeValue(ctx, ns);
+    int trip = bqs_guard_end(vm);
+    if (trip != BQS_TRIP_NONE) {
+        bqs_set_trip_diag(vm, trip);
+        vm->status = BQS_STATUS_ERR;
+        return;
+    }
     bqs_buf_set_cstr(&vm->out_buf, "null");
     vm->status = BQS_STATUS_OK;
 }
@@ -1884,12 +2076,6 @@ static void bqs_do_eval_expr(BqsEngine *vm) {
             vm->status = BQS_STATUS_ERR;
             return;
         }
-        int trip = bqs_guard_end(vm);
-        if (trip != BQS_TRIP_NONE) {
-            bqs_set_trip_diag(vm, trip);
-            vm->status = BQS_STATUS_ERR;
-            return;
-        }
         JSValue ns = JS_GetModuleNamespace(ctx, mod_def);
         if (JS_IsException(ns)) {
             bqs_capture_exception(vm, ctx, JS_GetException(ctx));
@@ -1900,6 +2086,13 @@ static void bqs_do_eval_expr(BqsEngine *vm) {
         JS_FreeValue(ctx, ns);
         if (JS_IsException(fn)) {
             bqs_capture_exception(vm, ctx, JS_GetException(ctx));
+            vm->status = BQS_STATUS_ERR;
+            return;
+        }
+        int trip = bqs_guard_end(vm);
+        if (trip != BQS_TRIP_NONE) {
+            JS_FreeValue(ctx, fn);
+            bqs_set_trip_diag(vm, trip);
             vm->status = BQS_STATUS_ERR;
             return;
         }
@@ -2014,19 +2207,32 @@ static void bqs_do_eval_expr(BqsEngine *vm) {
         vm->status = BQS_STATUS_ERR;
         return;
     }
-    int trip = bqs_guard_end(vm);
-    if (trip != BQS_TRIP_NONE) {
+    if (vm->guard.tripped != BQS_TRIP_NONE || vm->guard.steps_tripped) {
         JS_FreeValue(ctx, ret);
+        int trip = bqs_guard_end(vm);
         bqs_set_trip_diag(vm, trip);
         vm->status = BQS_STATUS_ERR;
         return;
     }
 
     BqsBuf loc = { 0 };
-    bool ok = bqs_convert_value(vm, ctx, ret, 1, &loc, &vm->out_buf);
+    size_t nodes = 0;
+    bool ok = bqs_convert_value(vm, ctx, ret, 1, &nodes, &loc, &vm->out_buf);
     bqs_buf_free(&loc);
     JS_FreeValue(ctx, ret);
-    vm->status = ok ? BQS_STATUS_OK : BQS_STATUS_ERR;
+    int trip = bqs_guard_end(vm);
+    if (trip != BQS_TRIP_NONE) {
+        bqs_buf_clear(&vm->out_buf);
+        bqs_set_trip_diag(vm, trip);
+        vm->status = BQS_STATUS_ERR;
+        return;
+    }
+    if (!ok) {
+        bqs_buf_clear(&vm->out_buf);
+        vm->status = BQS_STATUS_ERR;
+        return;
+    }
+    vm->status = BQS_STATUS_OK;
 }
 
 static void bqs_worker_loop(BqsEngine *vm) {
@@ -2254,6 +2460,7 @@ uint64_t bqs_create(
     uint64_t memory_limit,
     uint64_t stack_limit,
     uint64_t step_budget,
+    uint64_t max_result_nodes,
     int32_t harden,
     uint8_t *err_buf,
     size_t err_cap,
@@ -2273,6 +2480,7 @@ uint64_t bqs_create(
     vm->guard.stack_threshold = slim - headroom;
     vm->guard.step_budget = step_budget > 0 ? (size_t)step_budget : 1;
     vm->harden = harden != 0;
+    vm->max_result_nodes = max_result_nodes > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)max_result_nodes;
 
     size_t reserve = slim + 2u * 1024u * 1024u;
     if (reserve < BQS_FIBER_RESERVE_MIN) reserve = BQS_FIBER_RESERVE_MIN;

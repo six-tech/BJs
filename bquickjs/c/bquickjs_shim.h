@@ -44,6 +44,7 @@ BQS_EXPORT uint64_t bqs_create(
     uint64_t memory_limit,
     uint64_t stack_limit,
     uint64_t step_budget,
+    uint64_t max_result_nodes,
     int32_t harden,
     uint8_t *err_buf,
     size_t err_cap,

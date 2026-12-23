@@ -7,6 +7,7 @@ pub extern service QuickJsAbi {
         memory_limit: u64,
         stack_limit: u64,
         step_budget: u64,
+        max_result_nodes: u64,
         harden: i32,
         mut err_buf: [u8],
         mut out_err_len: u64,
