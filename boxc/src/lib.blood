@@ -1,2 +1,2 @@
-// OXC 0.153.0 Rust cdylib implementation of bjs.TsCompiler.
+// OXC 0.153.0 Rust cdylib implementation of bjs.TsCompiler and bjs.TsAnalyzer.
 namespace boxc

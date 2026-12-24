@@ -213,8 +213,9 @@ test "compile_module collects static imports and rejects dynamic import and free
         }
         assert dyn_err is .Some(d) && d.kind == .Semantic && d.message.contains("dynamic `import()`") && d.line == .Some(1)
 
+        let freeze_opts = bjs.CompileOptions { freeze_specifier: .Some("dxn.dtcg/freeze") }
         let freeze_err: Option<bjs.JsDiagnostic> = try {
-            let _out = bjs.TsCompiler.compile_module("import { check } from 'dxn.dtcg/freeze';\nexport const x = check;", .JavaScript, opts)?
+            let _out = bjs.TsCompiler.compile_module("import { check } from 'dxn.dtcg/freeze';\nexport const x = check;", .JavaScript, freeze_opts)?
             .None
         } catch {
             bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })

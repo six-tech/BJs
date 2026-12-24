@@ -1,0 +1,529 @@
+namespace boxc
+
+priv fn zero_based_line_col(text: str, needle: str) -> (u32, u32) {
+    let offset: u64 = text.find(needle) ?? 0
+    let prefix: view str = text[0..offset]
+    let line: u32 = 0
+    let col: u32 = 0
+    for ch in prefix.chars() {
+        if ch == 10 {
+            line += 1
+            col = 0
+        } else {
+            col += 1
+        }
+    }
+    (line, col)
+}
+
+priv fn count_newlines(text: str) -> u64 {
+    let raw: [u8] = text
+    let count: u64 = 0
+    for i in 0u64..raw.len() {
+        if raw[i] == '\n' {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn is_pure_ascii(text: str) -> bool {
+    let raw: [u8] = text
+    for i in 0u64..raw.len() {
+        if raw[i] >= 128u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_str_array(parent: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let arr: std.json.Cursor = parent.field(key)?
+    while arr.next_elem()? is .Some(item) {
+        out.push(item.as_str()?)
+    }
+    out
+}
+
+test "REQ-04: JSX and TSX compile across Preserve, Classic, and Automatic runtimes" {
+    provide { Oxc } {
+        bjs.TsCompiler.check_expression("<View class=\"a\" />", .Jsx)?
+        bjs.TsCompiler.check_expression("<Comp<number> value={1 as number} />", .Tsx)?
+
+        let jsx_src: str = "export const App = () => <View><Text>Hi</Text></View>;"
+        let preserved_jsx = bjs.TsCompiler.compile_module(
+            jsx_src,
+            .Jsx,
+            bjs.CompileOptions { jsx: bjs.JsxConfig { runtime: .Preserve } },
+        )?
+        assert preserved_jsx.code.contains("<View><Text>Hi</Text></View>")
+
+        let tsx_src: str = "interface Props { label: string }\nexport const Tag = (props: Props) => <><View>{props.label as string}</View></>;"
+        let preserved_tsx = bjs.TsCompiler.compile_module(
+            tsx_src,
+            .Tsx,
+            bjs.CompileOptions { jsx: bjs.JsxConfig { runtime: .Preserve } },
+        )?
+        assert !preserved_tsx.code.contains("interface Props")
+        assert !preserved_tsx.code.contains("as string")
+        assert preserved_tsx.code.contains("<View>")
+
+        let classic_tsx = bjs.TsCompiler.compile_module(
+            tsx_src,
+            .Tsx,
+            bjs.CompileOptions {
+                jsx: bjs.JsxConfig {
+                    runtime: .Classic
+                    pragma: .Some("h")
+                    pragma_frag: .Some("Fragment")
+                }
+            },
+        )?
+        assert !classic_tsx.code.contains("<View>")
+        assert classic_tsx.code.contains("h(Fragment")
+        assert classic_tsx.code.contains("h(View")
+
+        let auto_tsx = bjs.TsCompiler.compile_module(
+            tsx_src,
+            .Tsx,
+            bjs.CompileOptions {
+                jsx: bjs.JsxConfig {
+                    runtime: .Automatic
+                    import_source: .Some("tinto/jsx")
+                }
+            },
+        )?
+        assert !auto_tsx.code.contains("<View>")
+        assert auto_tsx.code.contains("tinto/jsx/jsx-runtime")
+    }
+}
+
+test "REQ-04: TS enum lowers safely and large TSX passes nesting guard while deep JSX is rejected" {
+    provide { Oxc } {
+        let enum_src: str = "export enum Direction { Up = 1, Down, Left = \"L\" }\nexport const Label = () => <Text>{Direction.Down}</Text>;"
+        let compiled = bjs.TsCompiler.compile_module(
+            enum_src,
+            .Tsx,
+            bjs.CompileOptions {
+                jsx: bjs.JsxConfig { runtime: .Classic, pragma: .Some("h") }
+            },
+        )?
+        assert compiled.code.contains("Direction")
+        assert compiled.code.contains("2")
+
+        // Exceeds coarse_units (>120 tokens) so nesting.rs runs full JSX-aware token scan.
+        let large_tsx: str = ""
+        large_tsx.push("import { View, Text } from \"tinto/primitives\";\n")
+        large_tsx.push("export const identity = <T,>(x: T): T => x;\n")
+        large_tsx.push("export function ComplexList<T extends { id: string }>(items: T[]) {\n")
+        large_tsx.push("  const pattern = /item\\/[0-9]+/g;\n")
+        large_tsx.push("  return (\n")
+        large_tsx.push("    <View class=\"flex flex-col gap-2\">\n")
+        for i in 0u64..12u64 {
+            large_tsx.push("      <Comp<Array<string>> id=\"row-${i}\" label=\"Don't fail 1/2\" onPress={() => pattern.test(\"item/1\")}>\n")
+            large_tsx.push("        <Text>Row ${i}: 1 / 2 and don't split</Text>\n")
+            large_tsx.push("      </Comp>\n")
+        }
+        large_tsx.push("    </View>\n")
+        large_tsx.push("  );\n")
+        large_tsx.push("}\n")
+        large_tsx.push("export const afterJsx = /after\\/tag/.test(\"after/tag\");\n")
+
+        let large_out = bjs.TsCompiler.compile_module(
+            large_tsx,
+            .Tsx,
+            bjs.CompileOptions { jsx: bjs.JsxConfig { runtime: .Preserve } },
+        )?
+        assert large_out.code.contains("ComplexList")
+        assert large_out.code.contains("afterJsx")
+
+        // Deeply nested JSX must still trigger nesting DoS guard.
+        let deep_jsx: str = "export const Deep = () => "
+        for _ in 0u64..240u64 {
+            deep_jsx.push("<div>")
+        }
+        deep_jsx.push("x")
+        for _ in 0u64..240u64 {
+            deep_jsx.push("</div>")
+        }
+        deep_jsx.push(";")
+        let deep_err: Option<bjs.JsDiagnostic> = try {
+            let _out = bjs.TsCompiler.compile_module(deep_jsx, .Jsx, bjs.CompileOptions {})?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert deep_err is .Some(d) && d.kind == .Syntax && d.message.contains("nests too deeply")
+    }
+}
+
+test "REQ-05: configurable freeze_specifier allows dxn.dtcg/freeze when None and rejects when configured" {
+    provide { Oxc } {
+        let src: str = "import { check } from \"dxn.dtcg/freeze\";\nexport const v = check(1);"
+        let ok_out = bjs.TsCompiler.compile_module(src, .JavaScript, bjs.CompileOptions {})?
+        assert ok_out.imports.len() == 1 && ok_out.imports[0] == "dxn.dtcg/freeze"
+
+        let rejected_default: Option<bjs.JsDiagnostic> = try {
+            let _out = bjs.TsCompiler.compile_module(
+                src,
+                .JavaScript,
+                bjs.CompileOptions { freeze_specifier: .Some("dxn.dtcg/freeze") },
+            )?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert rejected_default is .Some(d) && d.kind == .Semantic && d.message.contains("dxn.dtcg/freeze")
+
+        let custom_src: str = "import { guard } from \"tinto/internal\";\nexport const g = guard;"
+        let ok_custom = bjs.TsCompiler.compile_module(custom_src, .JavaScript, bjs.CompileOptions {})?
+        assert ok_custom.imports.len() == 1 && ok_custom.imports[0] == "tinto/internal"
+
+        let rejected_custom: Option<bjs.JsDiagnostic> = try {
+            let _out = bjs.TsCompiler.compile_module(
+                custom_src,
+                .JavaScript,
+                bjs.CompileOptions { freeze_specifier: .Some("tinto/internal") },
+            )?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert rejected_custom is .Some(d) && d.kind == .Semantic && d.message.contains("tinto/internal")
+    }
+}
+
+test "REQ-06: emits standard V3 sourcemap JSON and lookup_sourcemap resolves original coordinates" {
+    provide { Oxc } {
+        let src: str = "import type { Meta } from \"tinto/primitives\";\ninterface Props { count: number }\nexport function Counter(props: Props) {\n  const doubled: number = computeDouble(props.count);\n  return <Text>{doubled}</Text>;\n}\n"
+        let out = bjs.TsCompiler.compile_module(
+            src,
+            .Tsx,
+            bjs.CompileOptions {
+                source_map: true
+                emit_v3_sourcemap: true
+                filename: .Some("./src/components/Counter.tsx")
+                jsx: bjs.JsxConfig { runtime: .Classic, pragma: .Some("h") }
+            },
+        )?
+        assert !out.mappings.is_empty()
+        let .Some(map_json) = out.source_map_json else {
+            assert false
+            return
+        }
+
+        let map_root: std.json.Cursor = std.json.Cursor.new(map_json)
+        let version: u64 = map_root.field("version")?.as_u64()?
+        assert version == 3
+        let sources: Vec<str> = parse_str_array(map_root, "sources")?
+        assert sources.len() == 1 && sources[0] == "./src/components/Counter.tsx"
+        let vlq_mappings: str = map_root.field("mappings")?.as_str()?
+        assert !vlq_mappings.is_empty()
+
+        let (gen_line, gen_col) = zero_based_line_col(out.code, "computeDouble")
+        let resolved = bjs.TsAnalyzer.lookup_sourcemap(map_json, gen_line, gen_col)?
+        assert resolved is .Some(pos) && pos.source == "src/components/Counter.tsx" && pos.line == 3 && pos.column >= 24 && pos.column <= 32
+
+        let miss = bjs.TsAnalyzer.lookup_sourcemap(map_json, 999, 0)?
+        assert miss is .None
+
+        let bad_map: Option<bjs.JsDiagnostic> = try {
+            let _pos = bjs.TsAnalyzer.lookup_sourcemap("{\"version\":2,\"mappings\":\"\"}", 0, 0)?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert bad_map is .Some(d) && d.kind == .Syntax
+    }
+}
+
+test "REQ-07: minify preserves properties, ascii_only escapes non-ASCII, and sourcemap aligns" {
+    provide { Oxc } {
+        let src: str = "const unusedHelper = 42;\nexport const banner: string = \"héllo 🚀 世界\";\nexport class Widget {\n  op_render(item: string): string {\n    return banner + item;\n  }\n}\nexport function greetAfterUnicode(name: string): string {\n  return name;\n}\n"
+        let out = bjs.TsCompiler.compile_module(
+            src,
+            .TypeScript,
+            bjs.CompileOptions {
+                minify: true
+                ascii_only: true
+                emit_v3_sourcemap: true
+                filename: .Some("./src/widget.ts")
+            },
+        )?
+        assert out.code.len() < src.len()
+        assert !out.code.contains("unusedHelper")
+        assert out.code.contains("op_render")
+        assert out.code.contains("greetAfterUnicode")
+        assert is_pure_ascii(out.code)
+
+        let .Some(map_json) = out.source_map_json else {
+            assert false
+            return
+        }
+        let (gen_line, gen_col) = zero_based_line_col(out.code, "greetAfterUnicode")
+        let resolved = bjs.TsAnalyzer.lookup_sourcemap(map_json, gen_line, gen_col)?
+        assert resolved is .Some(pos) && pos.source == "src/widget.ts" && pos.line == 7
+    }
+}
+
+test "REQ-08: strip_types_preserve_spans preserves 1:1 line/col and rejects enum and ctor param props" {
+    provide { Oxc } {
+        let ts_src: str = "import type { Foo } from \"./types\";\ninterface Config { retries: number; }\ndeclare enum Ambient { A = 1 }\nexport type Mode = \"fast\" | \"safe\";\nexport function run<T>(value: T, fallback?: number): number {\n  const n: number = (value as unknown as number)!;\n  const cfg = { retries: fallback ?? 1 } satisfies Config;\n  return n + cfg.retries;\n}\n"
+        let stripped = bjs.TsAnalyzer.strip_types_preserve_spans(
+            ts_src,
+            .TypeScript,
+            bjs.StripSpanOptions {},
+        )?
+        assert stripped.len() == ts_src.len()
+        assert count_newlines(stripped) == count_newlines(ts_src)
+        assert !stripped.contains("interface Config")
+        assert !stripped.contains("import type")
+        assert !stripped.contains("satisfies Config")
+        assert zero_based_line_col(stripped, "return n + cfg.retries;") == zero_based_line_col(ts_src, "return n + cfg.retries;")
+
+        let script_src: str = "const x: number = 1;\nconst y: number = await Promise.resolve(x as number);\nreturn y;\n"
+        let wrapped = bjs.TsAnalyzer.strip_types_preserve_spans(
+            script_src,
+            .TypeScript,
+            bjs.StripSpanOptions { wrap_async_iife: true, filename: .Some("plugin.ts") },
+        )?
+        assert wrapped.starts_with("(async () => {")
+        assert wrapped.ends_with("\n})()")
+        assert !wrapped.contains(": number")
+        assert !wrapped.contains("as number")
+        let (w_line, w_col) = zero_based_line_col(wrapped, "return y;")
+        let (s_line, s_col) = zero_based_line_col(script_src, "return y;")
+        assert w_line == s_line && w_col == s_col
+
+        let tsx_src: str = "export const App = (items: number[]) => <List<number> data={items as number[]} />;"
+        let stripped_tsx = bjs.TsAnalyzer.strip_types_preserve_spans(
+            tsx_src,
+            .Tsx,
+            bjs.StripSpanOptions {},
+        )?
+        assert stripped_tsx.len() == tsx_src.len()
+        assert !stripped_tsx.contains("<number>")
+        assert !stripped_tsx.contains("as number[]")
+        assert zero_based_line_col(stripped_tsx, "data={items") == zero_based_line_col(tsx_src, "data={items")
+
+        let enum_err: Option<bjs.JsDiagnostic> = try {
+            let _s = bjs.TsAnalyzer.strip_types_preserve_spans(
+                "enum Color { Red, Blue }",
+                .TypeScript,
+                bjs.StripSpanOptions { filename: .Some("bad_enum.ts") },
+            )?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert enum_err is .Some(d) && d.kind == .TypeStrip && d.message.contains("enum") && d.message.contains("as const") && d.line == .Some(1)
+
+        let ctor_err: Option<bjs.JsDiagnostic> = try {
+            let _s = bjs.TsAnalyzer.strip_types_preserve_spans(
+                "class Box {\n  constructor(public readonly x: number) {}\n}",
+                .TypeScript,
+                bjs.StripSpanOptions { filename: .Some("bad_ctor.ts") },
+            )?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert ctor_err is .Some(d) && d.kind == .TypeStrip && d.message.contains("parameter properties") && d.line == .Some(2)
+    }
+}
+
+test "REQ-09: parse_ast_json extracts TSX components, declarations, occupied bindings, and JSX tree" {
+    provide { Oxc } {
+        let src: str = "import { View, Text, Slot } from \"tinto/primitives\";\nexport interface CardProps { title?: string; tone?: Tone }\nexport type Tone = \"neutral\" | \"accent\";\nexport enum Size { Small, Large }\nexport class CardStore {}\n/**\n * Displays a titled surface container.\n */\nexport function Card({ title = \"Untitled\", tone = \"neutral\" }: CardProps) {\n  return (\n    <View class=\"p-4 rounded\" style={{ width: 320, opacity: 1 }}>\n      <Text>{title}</Text>\n      <Slot name=\"footer\" />\n    </View>\n  );\n}\n"
+        let ast_json = bjs.TsAnalyzer.parse_ast_json(
+            src,
+            .Tsx,
+            bjs.AstQueryOptions { filename: .Some("Card.tsx") },
+        )?
+        let root: std.json.Cursor = std.json.Cursor.new(ast_json)
+        assert root.field("filename")?.as_str()? == "Card.tsx"
+
+        let occupied: Vec<str> = parse_str_array(root, "occupied_bindings")?
+        assert occupied.contains("View") && occupied.contains("Card") && occupied.contains("CardProps") && occupied.contains("CardStore") && occupied.contains("Size")
+
+        let comps: std.json.Cursor = root.field("components")?
+        let .Some(card) = comps.next_elem()? else {
+            assert false
+            return
+        }
+        assert card.field("name")?.as_str()? == "Card"
+        assert card.field("exported")?.as_str()? == "named"
+        assert card.field("doc")?.as_str()? == "Displays a titled surface container."
+        assert card.field("propsType")?.as_str()? == "CardProps"
+        assert card.field("propDefaults")?.field("title")?.as_str()? == "\"Untitled\""
+        let rendered: Vec<str> = parse_str_array(card, "renderedTags")?
+        assert rendered.contains("View") && rendered.contains("Text") && rendered.contains("Slot")
+
+        let tree: std.json.Cursor = card.field("jsxTree")?
+        assert tree.field("name")?.as_str()? == "View"
+        assert tree.field("kind")?.as_str()? == "element"
+        assert tree.field("line")?.as_u64()? == 11
+        assert tree.field("column")?.as_u64()? == 5
+        assert tree.field("classes")?.as_str()? == "p-4 rounded"
+        assert tree.field("styleLiterals")?.field("width")?.as_u64()? == 320
+
+        let children: std.json.Cursor = tree.field("children")?
+        let .Some(ch0) = children.next_elem()? else {
+            assert false
+            return
+        }
+        assert ch0.field("name")?.as_str()? == "Text"
+        let .Some(ch1) = children.next_elem()? else {
+            assert false
+            return
+        }
+        assert ch1.field("name")?.as_str()? == "Slot" && ch1.field("kind")?.as_str()? == "slot"
+
+        let classes_arr: std.json.Cursor = root.field("classes")?
+        assert classes_arr.next_elem()? is .Some(cls) && cls.field("name")?.as_str()? == "CardStore"
+        let ifaces_arr: std.json.Cursor = root.field("interfaces")?
+        assert ifaces_arr.next_elem()? is .Some(iface) && iface.field("name")?.as_str()? == "CardProps"
+        let aliases_arr: std.json.Cursor = root.field("typeAliases")?
+        assert aliases_arr.next_elem()? is .Some(alias) && alias.field("name")?.as_str()? == "Tone"
+        let enums_arr: std.json.Cursor = root.field("enums")?
+        assert enums_arr.next_elem()? is .Some(en) && en.field("name")?.as_str()? == "Size"
+    }
+}
+
+test "REQ-09: parse_ast_json projects all 5 ComponentMeta fixture shapes and multi-entry array" {
+    provide { Oxc } {
+        // 1. Button.meta.tsx shape (propGroups, presets, sections, non-literal JSX slotRight)
+        let button_meta: str = "import type { ComponentMeta } from \"tinto/primitives\";\nimport { Text, View } from \"tinto/primitives\";\nimport { Button } from \"./Button\";\nexport default {\n  id: \"button\",\n  title: \"Button\",\n  group: \"Buttons\",\n  component: Button,\n  propGroups: { Icons: { order: 1, defaultOpen: true } },\n  presets: [{ id: \"primary-cta\", label: \"Primary CTA\", props: { text: \"Save\", variant: \"primary\" } }],\n  sections: [\n    {\n      title: \"Icons & Slots\",\n      states: {\n        \"With badge slot\": {\n          props: {\n            text: \"Inbox\",\n            showSlotRight: true,\n            slotRight: () => <Text>3</Text>,\n          },\n        },\n      },\n    },\n  ],\n} satisfies ComponentMeta<typeof Button>;\n"
+        let btn_json = bjs.TsAnalyzer.parse_ast_json(button_meta, .Tsx, bjs.AstQueryOptions {})?
+        let btn_root: std.json.Cursor = std.json.Cursor.new(btn_json)
+        let btn_meta: std.json.Cursor = btn_root.field("meta")?
+        assert btn_meta.field("kind")?.as_str()? == "object"
+        let btn_entries: std.json.Cursor = btn_meta.field("entries")?
+        let .Some(btn_entry) = btn_entries.next_elem()? else {
+            assert false
+            return
+        }
+        assert btn_entry.field("id")?.as_str()? == "button"
+        assert btn_entry.field("component")?.field("kind")?.as_str()? == "ident"
+        assert btn_entry.field("component")?.field("name")?.as_str()? == "Button"
+        assert btn_entry.field("component")?.field("import")?.field("source")?.as_str()? == "./Button"
+        let btn_sections: std.json.Cursor = btn_entry.field("value")?.field("sections")?
+        let .Some(btn_sec0) = btn_sections.next_elem()? else {
+            assert false
+            return
+        }
+        let slot_right: std.json.Cursor = btn_sec0.field("states")?.field("With badge slot")?.field("props")?.field("slotRight")?
+        assert slot_right.field("kind")?.as_str()? == "code"
+        assert slot_right.field("raw")?.as_str()? == "() => <Text>3</Text>"
+
+        // 2. ToolbarGroup.meta.tsx shape (scope: { in: [Toolbar] })
+        let toolbar_meta: str = "import type { ComponentMeta } from \"tinto/primitives\";\nimport { Toolbar } from \"./Toolbar\";\nimport { ToolbarGroup } from \"./ToolbarGroup\";\nexport default {\n  id: \"toolbar-group\",\n  title: \"ToolbarGroup\",\n  group: \"Buttons\",\n  component: ToolbarGroup,\n  scope: { in: [Toolbar] },\n  sections: [{ title: \"Group States\", states: { Default: { props: { accessibilityLabel: \"Alignment\" } } } }],\n} satisfies ComponentMeta<typeof ToolbarGroup>;\n"
+        let tb_json = bjs.TsAnalyzer.parse_ast_json(toolbar_meta, .Tsx, bjs.AstQueryOptions {})?
+        let tb_entries: std.json.Cursor = std.json.Cursor.new(tb_json).field("meta")?.field("entries")?
+        let .Some(tb_entry) = tb_entries.next_elem()? else {
+            assert false
+            return
+        }
+        assert tb_entry.field("id")?.as_str()? == "toolbar-group"
+        let in_arr: std.json.Cursor = tb_entry.field("value")?.field("scope")?.field("in")?
+        let .Some(tb_ref) = in_arr.next_elem()? else {
+            assert false
+            return
+        }
+        assert tb_ref.field("kind")?.as_str()? == "ident"
+        assert tb_ref.field("name")?.as_str()? == "Toolbar"
+        assert tb_ref.field("import")?.field("source")?.as_str()? == "./Toolbar"
+
+        // 3. Card.meta.tsx shape (presets + KPI sections)
+        let card_meta: str = "import type { ComponentMeta } from \"tinto/primitives\";\nimport { Card } from \"./Card\";\nexport default {\n  id: \"card\",\n  title: \"Card\",\n  group: \"Layout\",\n  component: Card,\n  propGroups: { Header: { order: 1, defaultOpen: true } },\n  presets: [{ id: \"kpi-metric\", label: \"KPI Metric\", props: { variant: \"outlined\", kpiValue: \"98.4%\" } }],\n  sections: [{ title: \"KPI Metric Layout\", states: { \"KPI Positive\": { props: { kpiTrendDirection: \"up\" } } } }],\n} satisfies ComponentMeta<typeof Card>;\n"
+        let card_json = bjs.TsAnalyzer.parse_ast_json(card_meta, .Tsx, bjs.AstQueryOptions {})?
+        let card_entries: std.json.Cursor = std.json.Cursor.new(card_json).field("meta")?.field("entries")?
+        assert card_entries.next_elem()? is .Some(ce) && ce.field("id")?.as_str()? == "card"
+
+        // 4. DataTable.meta.tsx shape (size + nested columns/data literal arrays)
+        let table_meta: str = "import type { ComponentMeta } from \"tinto/primitives\";\nimport { DataTable } from \"./DataTable\";\nexport default {\n  id: \"block-data-table\",\n  title: \"DataTable\",\n  group: \"Data Display\",\n  size: { width: 640, height: 280 },\n  component: DataTable,\n  sections: [{ title: \"Sizes\", states: { Default: { props: { stripe: true, columns: [{ key: \"symbol\", width: 100 }], data: [{ symbol: \"TINTO\", price: \"$142.80\" }] } } } }],\n} satisfies ComponentMeta<typeof DataTable>;\n"
+        let dt_json = bjs.TsAnalyzer.parse_ast_json(table_meta, .Tsx, bjs.AstQueryOptions {})?
+        let dt_entries: std.json.Cursor = std.json.Cursor.new(dt_json).field("meta")?.field("entries")?
+        let .Some(dt_entry) = dt_entries.next_elem()? else {
+            assert false
+            return
+        }
+        assert dt_entry.field("id")?.as_str()? == "block-data-table"
+        assert dt_entry.field("value")?.field("size")?.field("width")?.as_u64()? == 640
+        assert dt_entry.field("value")?.field("size")?.field("height")?.as_u64()? == 280
+
+        // 5. DockArea.meta.tsx shape (deeply nested defaultLayout object)
+        let dock_meta: str = "import type { ComponentMeta } from \"tinto/primitives\";\nimport { DockArea } from \"./DockArea\";\nexport default {\n  id: \"block-dock-area\",\n  title: \"DockArea\",\n  group: \"Layout\",\n  size: { width: 720, height: 420 },\n  component: DockArea,\n  sections: [{ title: \"Workspace Layouts\", states: { Default: { props: { defaultLayout: { center: { type: \"split\", axis: \"horizontal\", children: [{ type: \"tabs\", panels: [\"Canvas\", \"Code\"], activeIndex: 0 }] } } } } } }],\n} satisfies ComponentMeta<typeof DockArea>;\n"
+        let dock_json = bjs.TsAnalyzer.parse_ast_json(dock_meta, .Tsx, bjs.AstQueryOptions {})?
+        let dock_entries: std.json.Cursor = std.json.Cursor.new(dock_json).field("meta")?.field("entries")?
+        assert dock_entries.next_elem()? is .Some(de) && de.field("id")?.as_str()? == "block-dock-area"
+
+        // 6. Multi-entry array export default [...]
+        let array_meta: str = "import { Alpha } from \"./Alpha\";\nimport { Beta } from \"./Beta\";\nexport default [\n  { id: \"alpha\", component: Alpha, states: { Default: {} } },\n  { id: \"beta\", component: Beta, states: { Default: {} } },\n] as const;\n"
+        let arr_json = bjs.TsAnalyzer.parse_ast_json(array_meta, .Tsx, bjs.AstQueryOptions {})?
+        let arr_meta_obj: std.json.Cursor = std.json.Cursor.new(arr_json).field("meta")?
+        assert arr_meta_obj.field("kind")?.as_str()? == "array"
+        let arr_entries: std.json.Cursor = arr_meta_obj.field("entries")?
+        assert arr_entries.next_elem()? is .Some(e0) && e0.field("id")?.as_str()? == "alpha"
+        assert arr_entries.next_elem()? is .Some(e1) && e1.field("id")?.as_str()? == "beta"
+    }
+}
+
+test "REQ-10: scan_imports_full classifies static, type-only, side-effect, re-exports, and dynamic imports" {
+    provide { Oxc } {
+        let static_src: str = "import \"tinto/polyfill\";\nimport type { Meta } from \"tinto/primitives\";\nimport Def, { a, type B as LocalB } from \"./mod\";\nimport * as ns from \"./ns\";\nexport { x, type Y as Z } from \"./re\";\nexport * as all from \"./all\";\nexport * from \"./bare\";\n"
+        let scan = bjs.TsAnalyzer.scan_imports_full(static_src, .TypeScript, bjs.ImportScanOptions {})?
+        assert !scan.has_dynamic_import
+        assert scan.entries.len() == 7
+
+        assert scan.entries[0].kind == .StaticImport && scan.entries[0].is_side_effect && !scan.entries[0].is_type_only && scan.entries[0].specifier == .Some("tinto/polyfill")
+        assert scan.entries[1].kind == .StaticImport && scan.entries[1].is_type_only && !scan.entries[1].is_side_effect && scan.entries[1].specifier == .Some("tinto/primitives")
+        assert scan.entries[1].specifiers.len() == 1 && scan.entries[1].specifiers[0].is_type
+
+        assert scan.entries[2].kind == .StaticImport && !scan.entries[2].is_type_only && !scan.entries[2].is_side_effect
+        assert scan.entries[2].specifiers.len() == 3
+        assert scan.entries[2].specifiers[0].kind == .Default && scan.entries[2].specifiers[0].local == "Def"
+        assert scan.entries[2].specifiers[1].kind == .Named && scan.entries[2].specifiers[1].imported == "a" && !scan.entries[2].specifiers[1].is_type
+        assert scan.entries[2].specifiers[2].kind == .Named && scan.entries[2].specifiers[2].imported == "B" && scan.entries[2].specifiers[2].local == "LocalB" && scan.entries[2].specifiers[2].is_type
+
+        assert scan.entries[3].kind == .StaticImport && scan.entries[3].specifiers.len() == 1 && scan.entries[3].specifiers[0].kind == .Namespace && scan.entries[3].specifiers[0].local == "ns"
+        assert scan.entries[4].kind == .ExportFrom && scan.entries[4].specifier == .Some("./re") && scan.entries[4].specifiers.len() == 2 && scan.entries[4].specifiers[1].is_type
+        assert scan.entries[5].kind == .ExportAll && scan.entries[5].specifier == .Some("./all") && scan.entries[5].specifiers.len() == 1 && scan.entries[5].specifiers[0].local == "all"
+        assert scan.entries[6].kind == .ExportAll && scan.entries[6].specifier == .Some("./bare") && scan.entries[6].specifiers.len() == 0
+
+        let dyn_src: str = "const TARGET = \"./from-const\";\nconst a = import(\"./literal\");\nconst b = import(`./tpl`);\nconst c = import(TARGET);\nfunction load(TARGET: string) { return import(TARGET); }\n"
+        let disallowed: Option<bjs.JsDiagnostic> = try {
+            let _r = bjs.TsAnalyzer.scan_imports_full(dyn_src, .TypeScript, bjs.ImportScanOptions { allow_dynamic_import: false })?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert disallowed is .Some(d) && d.kind == .Semantic && d.message.contains("dynamic `import()`")
+
+        let allowed = bjs.TsAnalyzer.scan_imports_full(dyn_src, .TypeScript, bjs.ImportScanOptions { allow_dynamic_import: true })?
+        assert allowed.has_dynamic_import
+        assert allowed.entries.len() == 4
+        assert allowed.entries[0].kind == .DynamicImport && allowed.entries[0].specifier == .Some("./literal") && !allowed.entries[0].is_dynamic_expr
+        assert allowed.entries[1].kind == .DynamicImport && allowed.entries[1].specifier == .Some("./tpl") && !allowed.entries[1].is_dynamic_expr
+        assert allowed.entries[2].kind == .DynamicImport && allowed.entries[2].specifier == .Some("./from-const") && !allowed.entries[2].is_dynamic_expr
+        assert allowed.entries[3].kind == .DynamicImport && allowed.entries[3].specifier is .None && allowed.entries[3].is_dynamic_expr
+
+        // Freeze specifier in scan_imports_full is opt-in (None allows dxn.dtcg/freeze).
+        let freeze_src: str = "import { check } from \"dxn.dtcg/freeze\";"
+        let scan_ok = bjs.TsAnalyzer.scan_imports_full(freeze_src, .JavaScript, bjs.ImportScanOptions {})?
+        assert scan_ok.entries.len() == 1 && scan_ok.entries[0].specifier == .Some("dxn.dtcg/freeze")
+
+        let scan_blocked: Option<bjs.JsDiagnostic> = try {
+            let _r = bjs.TsAnalyzer.scan_imports_full(
+                freeze_src,
+                .JavaScript,
+                bjs.ImportScanOptions { freeze_specifier: .Some("dxn.dtcg/freeze") },
+            )?
+            .None
+        } catch {
+            bjs.JsDiagnostic { kind, message, specifier, line, column, stack } => .Some(bjs.JsDiagnostic { kind, message, specifier, line, column, stack })
+        }
+        assert scan_blocked is .Some(d) && d.kind == .Semantic && d.message.contains("dxn.dtcg/freeze")
+    }
+}

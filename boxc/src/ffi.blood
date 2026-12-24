@@ -1,9 +1,14 @@
 namespace boxc
 
 /// Panic-safe C ABI bindings to the boxc_native OXC 0.153.0 cdylib.
-extern service BoxcFfi {
+pub extern service BoxcFfi {
     fn check_expression(src: [u8], lang: u32) -> Option<std.ffi.Ptr<u8>> = "boxc_check_expression"
     fn compile_module(src: [u8], lang: u32, flags: u32, freeze_spec: [u8]) -> Option<std.ffi.Ptr<u8>> = "boxc_compile_module"
+    fn compile_module_v2(req: [u8]) -> Option<std.ffi.Ptr<u8>> = "boxc_compile_module_v2"
+    fn parse_ast_json(req: [u8]) -> Option<std.ffi.Ptr<u8>> = "boxc_parse_ast_json"
+    fn scan_imports_full(req: [u8]) -> Option<std.ffi.Ptr<u8>> = "boxc_scan_imports_full"
+    fn strip_types_preserve_spans(req: [u8]) -> Option<std.ffi.Ptr<u8>> = "boxc_strip_types_preserve_spans"
+    fn sourcemap_lookup(req: [u8]) -> Option<std.ffi.Ptr<u8>> = "boxc_sourcemap_lookup"
     fn is_valid_identifier(name: [u8]) -> u32 = "boxc_is_valid_identifier"
     fn validate_dts(src: [u8]) -> Option<std.ffi.Ptr<u8>> = "boxc_validate_dts"
     fn buf_len(buf: std.ffi.Ptr<u8>) -> std.ffi.CSize = "boxc_buf_len"
@@ -30,5 +35,24 @@ priv fn read_and_free_buf(buf: std.ffi.Ptr<u8>) -> str needs { BoxcFfi } fails {
         std.text.from_utf8(dst)?
     } catch {
         std.Malformed { .. } => fail bjs.JsDiagnostic.new(.HostError, "boxc_native returned invalid UTF-8")
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, value: str) {
+    std.json.push_str_with(mut out, value, std.json.PutStrOptions {})
+}
+
+priv fn push_json_opt_str(mut out: std.bytes.Bytes, value: Option<str>) {
+    match value {
+        .Some(text) => push_json_str(mut out, text)
+        .None => out.push_str("null")
+    }
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, flag: bool) {
+    if flag {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
     }
 }
