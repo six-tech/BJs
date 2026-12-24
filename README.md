@@ -91,7 +91,7 @@ blood test --release --all-reaching boxc
 
 ### Evaluate a hardened expression with `bquickjs.QuickJs`
 
-```blood
+```rust
 provide { bquickjs.QuickJs } {
     let cfg = bjs.EngineConfig {
         memory_limit: 16_777_216
@@ -115,7 +115,7 @@ provide { bquickjs.QuickJs } {
 
 ### Compile and strip TypeScript with `boxc.TsCompiler.Oxc`
 
-```blood
+```rust
 provide { boxc.TsCompiler.Oxc } {
     let opts = bjs.CompileOptions {
         source_map: true
@@ -133,7 +133,7 @@ provide { boxc.TsCompiler.Oxc } {
 
 ### Test consumer code with pure mock layers
 
-```blood
+```rust
 provide { bjs.JsEngine.Mock, bjs.TsCompiler.Mock } {
     assert bjs.TsCompiler.is_valid_identifier("themeColor")
 }

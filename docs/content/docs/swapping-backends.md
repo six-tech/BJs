@@ -10,7 +10,7 @@ order: 50
 Blood `0.0.19` requires a shared ancestor `workspace.blood` when one repository depends on another
 via `.Path`:
 
-```blood
+```rust
 Workspace {
     members: [
         "BJs/bjs"

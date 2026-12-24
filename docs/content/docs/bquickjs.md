@@ -13,7 +13,7 @@ OS I/O, compiled directly with `-O3` via Blood `Ffi { Link { c_sources } }`.
 Blood `0.0.19` requires listing package-local `extern service` dependencies on layers, so
 `bquickjs` exports `pub bundle QuickJs = { QuickJsAbi, JsEngine.QuickJs }`:
 
-```blood
+```rust
 provide { bquickjs.QuickJs } {
     // Call bjs.JsEngine.* operations here.
 }
