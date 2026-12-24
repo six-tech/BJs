@@ -686,8 +686,7 @@ static inline int js_thread_join(js_thread_t thrd);
 #endif /* !defined(EMSCRIPTEN) && !defined(__wasi__) */
 
 // 64-bit targets (x86_64/arm64) use SSE2/FP registers rather than x87 80-bit
-// extended precision, so x87 FPCW adjustment is a no-op (and avoids inline
-// `__asm__` tokens rejected by Blood's external-package C scanner on MSVC).
+// extended precision, so x87 FPCW adjustment is a no-op.
 #define JS_X87_FPCW_SAVE_AND_ADJUST(cw)
 #define JS_X87_FPCW_RESTORE(cw)
 
