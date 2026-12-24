@@ -1,0 +1,516 @@
+namespace bjs_web
+
+/// Bit width of the low slot-index field in packed 32-bit browser JS value handles.
+pub const HANDLE_INDEX_BITS: u32 = 20
+
+/// Bitmask for the low 20-bit slot index in packed browser JS value handles.
+pub const HANDLE_INDEX_MASK: u32 = 0x000F_FFFF
+
+/// Maximum 12-bit generation value (4095) before a released slot enters resting quarantine.
+pub const HANDLE_MAX_GENERATION: u32 = 0x0FFF
+
+/// Immortal handle representing JavaScript `undefined`.
+pub const HANDLE_UNDEFINED: u32 = 0
+
+/// Immortal handle representing JavaScript `null`.
+pub const HANDLE_NULL: u32 = 1
+
+/// Immortal handle representing JavaScript `false`.
+pub const HANDLE_FALSE: u32 = 2
+
+/// Immortal handle representing JavaScript `true`.
+pub const HANDLE_TRUE: u32 = 3
+
+/// First dynamic handle slot index (indices 0..4 are immortal sentinels).
+pub const HANDLE_FIRST_DYNAMIC: u32 = 4
+
+/// Sentinel handle returned when a browser host operation threw an exception.
+pub const HANDLE_EXCEPTION: u32 = 0xFFFF_FFFF
+
+/// Maximum exact IEEE-754 f64 integer (Number.MAX_SAFE_INTEGER = 2^53 - 1).
+priv const MAX_SAFE_F64_INT: f64 = 9_007_199_254_740_991.0
+
+/// Errors raised by pure handle-table, host-length, and packed-buffer operations.
+@derive(Copy, Eq)
+pub enum HandleError {
+    TableFull
+    StaleHandle
+    InvalidLength
+    TruncatedBuffer
+}
+
+/// Extracts the low 20-bit slot index from a packed 32-bit handle.
+pub fn handle_index(raw: u32) -> u32 {
+    raw & HANDLE_INDEX_MASK
+}
+
+/// Extracts the upper 12-bit generation counter from a packed 32-bit handle.
+pub fn handle_generation(raw: u32) -> u32 {
+    raw >> HANDLE_INDEX_BITS
+}
+
+/// Packs a 20-bit slot index and 12-bit generation counter into one 32-bit handle.
+pub fn pack_handle(index: u32, generation: u32) -> u32 {
+    ((generation & HANDLE_MAX_GENERATION) << HANDLE_INDEX_BITS) | (index & HANDLE_INDEX_MASK)
+}
+
+/// Returns true when `raw` is one of the 4 immortal primitive sentinels (0..=3).
+pub fn is_immortal_handle(raw: u32) -> bool {
+    raw < HANDLE_FIRST_DYNAMIC
+}
+
+/// Returns true when `raw` is the exception sentinel (0xFFFFFFFF).
+pub fn is_exception_handle(raw: u32) -> bool {
+    raw == HANDLE_EXCEPTION
+}
+
+/// Converts a packed 32-bit browser handle into a bjs.JsValId.
+pub fn to_js_val_id(raw: u32) -> bjs.JsValId {
+    bjs.JsValId.new(raw.to_u64())
+}
+
+/// Converts a bjs.JsValId into a packed 32-bit browser handle.
+pub fn from_js_val_id(val: bjs.JsValId) -> u32 {
+    val.raw.to_u32()
+}
+
+/// Validates a host-returned linear-memory byte length is an exact integer in `0..=capacity`.
+pub fn validate_host_len(raw_len: f64, capacity: u64) -> u64 fails { HandleError } {
+    if !raw_len.is_finite() || raw_len < 0.0 || raw_len.fract() != 0.0 {
+        fail .InvalidLength
+    }
+    if raw_len > MAX_SAFE_F64_INT {
+        fail .InvalidLength
+    }
+    let n: u64 = raw_len.to_u64()
+    if n > capacity {
+        fail .InvalidLength
+    }
+    n
+}
+
+/// Mutually exclusive lifecycle state of a handle slot inside HandleTable.
+@derive(Copy, Eq)
+pub enum SlotState {
+    Immortal
+    Live
+    Free
+    Resting
+}
+
+/// Metadata for one slot in HandleTable.
+@derive(Copy, Eq)
+pub struct HandleSlot {
+    pub state: SlotState
+    pub generation: u32
+    pub refs: u32
+    pub tag: u32
+}
+
+/// Generation-checked 20-bit-index / 12-bit-generation handle table with resting quarantine.
+pub struct HandleTable {
+    priv slots: Vec<HandleSlot>
+    priv free_slots: Vec<u32>
+    priv resting: Vec<u32>
+    priv live_slots: u64
+}
+
+/// Creates a new HandleTable pre-populated with immortal handles 0..=3.
+pub fn HandleTable.new() -> HandleTable {
+    let slots: Vec<HandleSlot> = Vec.with_capacity(8)
+    slots.push(HandleSlot { state: .Immortal, generation: 0, refs: 1, tag: HANDLE_UNDEFINED })
+    slots.push(HandleSlot { state: .Immortal, generation: 0, refs: 1, tag: HANDLE_NULL })
+    slots.push(HandleSlot { state: .Immortal, generation: 0, refs: 1, tag: HANDLE_FALSE })
+    slots.push(HandleSlot { state: .Immortal, generation: 0, refs: 1, tag: HANDLE_TRUE })
+    HandleTable {
+        slots
+        free_slots: []
+        resting: []
+        live_slots: 0
+    }
+}
+
+/// Allocates a new live handle with reference count 1 and returns its packed 32-bit ID.
+pub fn HandleTable.alloc(mut table: HandleTable, tag: u32) -> u32 fails { HandleError } {
+    let maybe_index = try table.free_slots.pop()
+    match maybe_index {
+        .Ok(index) => {
+            let idx_u64: u64 = index.to_u64()
+            let generation: u32 = table.slots[idx_u64].generation
+            table.slots[idx_u64] = HandleSlot { state: .Live, generation, refs: 1, tag }
+            table.live_slots += 1
+            pack_handle(index, generation)
+        }
+        .Err(_) => {
+            let next_len: u64 = table.slots.len()
+            if next_len >= HANDLE_INDEX_MASK.to_u64() {
+                fail .TableFull
+            }
+            let index: u32 = next_len.to_u32()
+            table.slots.push(HandleSlot { state: .Live, generation: 0, refs: 1, tag })
+            table.live_slots += 1
+            pack_handle(index, 0)
+        }
+    }
+}
+
+/// Returns true when `raw` names a currently live handle (or an immortal sentinel 0..=3).
+pub fn HandleTable.is_live(table: HandleTable, raw: u32) -> bool {
+    if raw == HANDLE_EXCEPTION {
+        return false
+    }
+    if raw < HANDLE_FIRST_DYNAMIC {
+        return true
+    }
+    let idx: u64 = handle_index(raw).to_u64()
+    if idx >= table.slots.len() {
+        return false
+    }
+    let slot = table.slots[idx]
+    slot.state is .Live && slot.refs > 0 && slot.generation == handle_generation(raw)
+}
+
+/// Reads the tag stored in a live handle slot, failing with StaleHandle if invalid or released.
+pub fn HandleTable.slot_tag(table: HandleTable, raw: u32) -> u32 fails { HandleError } {
+    if raw == HANDLE_EXCEPTION {
+        fail .StaleHandle
+    }
+    let idx: u64 = handle_index(raw).to_u64()
+    if idx >= table.slots.len() {
+        fail .StaleHandle
+    }
+    let slot = table.slots[idx]
+    if raw < HANDLE_FIRST_DYNAMIC {
+        return slot.tag
+    }
+    if !(slot.state is .Live) || slot.refs == 0 || slot.generation != handle_generation(raw) {
+        fail .StaleHandle
+    }
+    slot.tag
+}
+
+/// Reads the current reference count of a live handle (1 for immortals), or 0 if stale.
+pub fn HandleTable.ref_count(table: HandleTable, raw: u32) -> u32 {
+    if !table.is_live(raw) {
+        return 0
+    }
+    table.slots[handle_index(raw).to_u64()].refs
+}
+
+/// Increments the reference count of a live handle (immortal handles 0..=3 are no-ops).
+pub fn HandleTable.retain(mut table: HandleTable, raw: u32) -> u32 fails { HandleError } {
+    if raw == HANDLE_EXCEPTION {
+        fail .StaleHandle
+    }
+    if raw < HANDLE_FIRST_DYNAMIC {
+        return raw
+    }
+    let idx: u64 = handle_index(raw).to_u64()
+    if idx >= table.slots.len() {
+        fail .StaleHandle
+    }
+    let slot = table.slots[idx]
+    if !(slot.state is .Live) || slot.refs == 0 || slot.generation != handle_generation(raw) {
+        fail .StaleHandle
+    }
+    if slot.refs == 0xFFFF_FFFF {
+        fail .TableFull
+    }
+    table.slots[idx] = HandleSlot {
+        state: .Live
+        generation: slot.generation
+        refs: slot.refs + 1
+        tag: slot.tag
+    }
+    raw
+}
+
+/// Decrements a handle's refcount, returning true when the slot is freed or quarantined.
+/// Immortal handles 0..=3 are never mutated and always return false.
+pub fn HandleTable.release(mut table: HandleTable, raw: u32) -> bool fails { HandleError } {
+    if raw == HANDLE_EXCEPTION {
+        fail .StaleHandle
+    }
+    if raw < HANDLE_FIRST_DYNAMIC {
+        return false
+    }
+    let idx: u64 = handle_index(raw).to_u64()
+    if idx >= table.slots.len() {
+        fail .StaleHandle
+    }
+    let slot = table.slots[idx]
+    if !(slot.state is .Live) || slot.refs == 0 || slot.generation != handle_generation(raw) {
+        fail .StaleHandle
+    }
+    let next_refs: u32 = slot.refs - 1
+    if next_refs > 0 {
+        table.slots[idx] = HandleSlot {
+            state: .Live
+            generation: slot.generation
+            refs: next_refs
+            tag: slot.tag
+        }
+        return false
+    }
+    table.live_slots -= 1
+    let index: u32 = handle_index(raw)
+    if slot.generation < HANDLE_MAX_GENERATION {
+        table.slots[idx] = HandleSlot {
+            state: .Free
+            generation: slot.generation + 1
+            refs: 0
+            tag: 0
+        }
+        table.free_slots.push(index)
+    } else {
+        table.slots[idx] = HandleSlot {
+            state: .Resting
+            generation: 0
+            refs: 0
+            tag: 0
+        }
+        table.resting.push(index)
+    }
+    true
+}
+
+/// Moves all generation-wrapped resting slots back into the free list at a quiescent boundary.
+pub fn HandleTable.flush_resting(mut table: HandleTable) -> u64 {
+    let flushed: u64 = table.resting.len()
+    while (try table.resting.pop()).ok() is .Some(index) {
+        let idx: u64 = index.to_u64()
+        let slot = table.slots[idx]
+        table.slots[idx] = HandleSlot {
+            state: .Free
+            generation: slot.generation
+            refs: 0
+            tag: 0
+        }
+        table.free_slots.push(index)
+    }
+    flushed
+}
+
+/// Returns the number of currently live dynamic handles (excluding immortals 0..=3).
+pub fn HandleTable.live_count(table: HandleTable) -> u64 {
+    table.live_slots
+}
+
+/// Returns the number of slots quarantined in resting state awaiting quiescent flush.
+pub fn HandleTable.resting_count(table: HandleTable) -> u64 {
+    table.resting.len()
+}
+
+/// Returns the number of immediately reusable free slots.
+pub fn HandleTable.free_count(table: HandleTable) -> u64 {
+    table.free_slots.len()
+}
+
+/// Returns total allocated slot capacity (including the 4 immortal sentinel slots).
+pub fn HandleTable.slot_count(table: HandleTable) -> u64 {
+    table.slots.len()
+}
+
+/// One live native host object entry tracked in InstanceSlab.
+@derive(Copy, Eq)
+pub struct InstanceEntry {
+    pub class_id: bjs.ClassId
+    pub host_id: bjs.HostObjectId
+}
+
+/// 1-based slab of native host object instances (0 means "no instance"), preserving wrapper identity.
+pub struct InstanceSlab {
+    priv slots: Vec<Option<InstanceEntry>>
+    priv host_to_id: Map<u64, u32>
+    priv free_slots: Vec<u32>
+    priv live_instances: u64
+}
+
+/// Creates an empty InstanceSlab.
+pub fn InstanceSlab.new() -> InstanceSlab {
+    InstanceSlab {
+        slots: []
+        host_to_id: Map.new()
+        free_slots: []
+        live_instances: 0
+    }
+}
+
+/// Keeps `(class_id, host_id)` and returns its stable 1-based instance ID.
+/// Re-keeping an already-held `host_id` returns its existing ID without duplicating slots.
+pub fn InstanceSlab.keep(mut slab: InstanceSlab, class_id: bjs.ClassId, host_id: bjs.HostObjectId) -> u32 {
+    if slab.host_to_id.lookup(host_id.raw) is .Some(existing_id) {
+        return existing_id
+    }
+    let entry = InstanceEntry { class_id, host_id }
+    let index: u32 = match try slab.free_slots.pop() {
+        .Ok(reused) => {
+            slab.slots[reused.to_u64()] = .Some(entry)
+            reused
+        }
+        .Err(_) => {
+            let idx: u32 = slab.slots.len().to_u32()
+            slab.slots.push(.Some(entry))
+            idx
+        }
+    }
+    let id: u32 = index + 1
+    slab.host_to_id.insert(host_id.raw, id)
+    slab.live_instances += 1
+    id
+}
+
+/// Looks up a live instance by its 1-based slab ID (0 always yields .None).
+pub fn InstanceSlab.get(slab: InstanceSlab, id: u32) -> Option<InstanceEntry> {
+    if id == 0 {
+        return .None
+    }
+    let idx: u64 = (id - 1).to_u64()
+    if idx >= slab.slots.len() {
+        return .None
+    }
+    slab.slots[idx]
+}
+
+/// Looks up the 1-based slab ID currently assigned to `host_id`.
+pub fn InstanceSlab.lookup_by_host(slab: InstanceSlab, host_id: bjs.HostObjectId) -> Option<u32> {
+    slab.host_to_id.lookup(host_id.raw)
+}
+
+/// Releases a 1-based slab ID and returns its removed entry; double-release is an idempotent .None.
+pub fn InstanceSlab.release(mut slab: InstanceSlab, id: u32) -> Option<InstanceEntry> {
+    if id == 0 {
+        return .None
+    }
+    let idx: u64 = (id - 1).to_u64()
+    if idx >= slab.slots.len() {
+        return .None
+    }
+    if slab.slots[idx] is .Some(entry) {
+        slab.slots[idx] = .None
+        let _ = slab.host_to_id.remove(entry.host_id.raw)
+        slab.free_slots.push(id - 1)
+        slab.live_instances -= 1
+        .Some(entry)
+    } else {
+        .None
+    }
+}
+
+/// Returns the number of live instances currently held in the slab.
+pub fn InstanceSlab.live_count(slab: InstanceSlab) -> u64 {
+    slab.live_instances
+}
+
+/// Owner category for cross-boundary cycle-accounting trace edges (matches JS op 46).
+@derive(Copy, Eq)
+pub enum TraceOwnerKind {
+    ClassPeer
+    Accessor
+    Node
+}
+
+/// Returns the wire tag for TraceOwnerKind (`0 = ClassPeer`, `1 = Accessor`, `2 = Node`).
+pub fn TraceOwnerKind.tag(kind: TraceOwnerKind) -> u32 {
+    match kind {
+        .ClassPeer => 0
+        .Accessor => 1
+        .Node => 2
+    }
+}
+
+/// One cross-boundary GC trace edge from a collectable owner peer to a retained browser handle.
+@derive(Copy, Eq)
+pub struct TraceEdge {
+    pub kind: TraceOwnerKind
+    pub owner: u32
+    pub generation: u32
+    pub value_handle: u32
+}
+
+/// Constructs a TraceEdge record.
+pub fn TraceEdge.new(kind: TraceOwnerKind, owner: u32, generation: u32, value_handle: u32) -> TraceEdge {
+    TraceEdge { kind, owner, generation, value_handle }
+}
+
+/// Primitive value decoded from a packed op-49 transfer buffer.
+@derive(Eq)
+pub enum PackedPrimitive {
+    Other
+    Bool(bool)
+    Number(f64)
+    String(str)
+    Date(f64)
+}
+
+/// One decoded element (or key-value entry) from a packed op-49 transfer buffer.
+@derive(Eq)
+pub struct PackedEntry {
+    pub key: str
+    pub value: PackedPrimitive
+}
+
+priv fn read_u32_le(packed: [u8], mut at: u64) -> u32 fails { HandleError } {
+    if packed.len() < at || packed.len() - at < 4 {
+        fail .TruncatedBuffer
+    }
+    let b0: u32 = packed[at].to_u32()
+    let b1: u32 = packed[at + 1].to_u32()
+    let b2: u32 = packed[at + 2].to_u32()
+    let b3: u32 = packed[at + 3].to_u32()
+    at += 4
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn read_f64_le(packed: [u8], mut at: u64) -> f64 fails { HandleError } {
+    if packed.len() < at || packed.len() - at < 8 {
+        fail .TruncatedBuffer
+    }
+    let lo: u64 = read_u32_le(packed, mut at)?.to_u64()
+    let hi: u64 = read_u32_le(packed, mut at)?.to_u64()
+    std.f64.from_bits(lo | (hi << 32))
+}
+
+priv fn read_utf8_len(packed: [u8], mut at: u64, byte_len: u64) -> str fails { HandleError } {
+    if packed.len() < at || packed.len() - at < byte_len {
+        fail .TruncatedBuffer
+    }
+    let end: u64 = at + byte_len
+    let text = std.text.from_utf8_lossy(packed[at..end])
+    at = end
+    text
+}
+
+/// Unpacks an op-49 binary buffer produced by `bjs_web.js` into typed primitive entries.
+pub fn unpack_primitives(packed: [u8], entries: bool) -> Vec<PackedEntry> fails { HandleError } {
+    let at: u64 = 0
+    let count: u64 = read_u32_le(packed, mut at)?.to_u64()
+    let cap: u64 = if count < packed.len() { count } else { packed.len() }
+    let out: Vec<PackedEntry> = Vec.with_capacity(cap)
+    for _ in 0..count {
+        let key: str = if entries {
+            let key_len: u64 = read_u32_le(packed, mut at)?.to_u64()
+            read_utf8_len(packed, mut at, key_len)?
+        } else {
+            ""
+        }
+        if at >= packed.len() {
+            fail .TruncatedBuffer
+        }
+        let tag: u8 = packed[at]
+        at += 1
+        let value: PackedPrimitive = match tag {
+            1 => .Bool(false)
+            2 => .Bool(true)
+            3 => .Number(read_f64_le(packed, mut at)?)
+            4 => {
+                let str_len: u64 = read_u32_le(packed, mut at)?.to_u64()
+                .String(read_utf8_len(packed, mut at, str_len)?)
+            }
+            5 => .Date(read_f64_le(packed, mut at)?)
+            _ => .Other
+        }
+        out.push(PackedEntry { key, value })
+    }
+    out
+}

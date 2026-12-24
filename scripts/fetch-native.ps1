@@ -1,8 +1,8 @@
-# Download & SHA-256-verify prebuilt BJs native libraries (windows-x86_64)
+# Download & SHA-256-verify prebuilt BJs native libraries (windows-x86_64: boxc_native + bquickjs_shim + Tier 1/2 headers)
 # from GitHub Releases into boxc/native/target/release/ and bquickjs/native/out/.
-# Usage: .\scripts\fetch-native.ps1 [-Tag v0.1.0]
+# Usage: .\scripts\fetch-native.ps1 [-Tag v0.1.3]
 param(
-    [string]$Tag = $(if ($env:BJS_NATIVE_TAG) { $env:BJS_NATIVE_TAG } else { "v0.1.0" }),
+    [string]$Tag = $(if ($env:BJS_NATIVE_TAG) { $env:BJS_NATIVE_TAG } else { "v0.1.3" }),
     [string]$Repo = $(if ($env:BJS_REPO) { $env:BJS_REPO } else { "six-tech/BJs" })
 )
 $ErrorActionPreference = "Stop"

@@ -1,0 +1,54 @@
+namespace bjs_web
+
+/// Opcode constants shared with companion `bjs_web/js/bjs_web.js`.
+pub const OP_TYPE_TAG: u32 = 0
+pub const OP_AS_BOOL: u32 = 1
+pub const OP_AS_NUMBER: u32 = 2
+pub const OP_STR_UTF16_LEN: u32 = 3
+pub const OP_READ_UTF8: u32 = 4
+pub const OP_BYTE_LENGTH: u32 = 5
+pub const OP_COPY_BYTES: u32 = 6
+pub const OP_GET_PROP: u32 = 9
+pub const OP_RETAIN: u32 = 16
+pub const OP_RELEASE: u32 = 17
+pub const OP_NEW_NUMBER: u32 = 18
+pub const OP_NEW_STRING: u32 = 19
+pub const OP_NEW_UINT8_ARRAY: u32 = 20
+pub const OP_NEW_ARRAY_BUFFER: u32 = 22
+pub const OP_SET_PROP: u32 = 24
+pub const OP_CALL_FN: u32 = 26
+pub const OP_WRAP_NATIVE: u32 = 28
+pub const OP_GET_NATIVE_HOST_ID: u32 = 29
+pub const OP_SAME_VALUE: u32 = 32
+pub const OP_TAKE_ERROR_MSG: u32 = 38
+pub const OP_TRACE_EDGE: u32 = 46
+pub const OP_PACK_PRIMITIVES: u32 = 49
+pub const OP_VM_CREATE: u32 = 60
+pub const OP_VM_DESTROY: u32 = 61
+pub const OP_VM_STOP: u32 = 62
+pub const OP_VM_IS_OOM: u32 = 63
+pub const OP_VM_IS_FINALIZING: u32 = 64
+pub const OP_VM_RUN_GC: u32 = 65
+pub const OP_VM_DRAIN_MICROTASKS: u32 = 66
+pub const OP_VM_DRAIN_REJECTIONS: u32 = 67
+pub const OP_REGISTER_CLASS: u32 = 68
+pub const OP_SET_GC_REFS: u32 = 69
+pub const OP_DRAIN_FINALIZED: u32 = 70
+pub const OP_EVAL_SCRIPT: u32 = 71
+pub const OP_EVAL_MODULE: u32 = 72
+pub const OP_SUBMIT_PACKED_OPS: u32 = 73
+pub const OP_INVALIDATE_MODULE: u32 = 74
+pub const OP_LOAD_CHUNK: u32 = 75
+
+/// Wasm host-import FFI boundary for browser-native JS execution.
+/// Every operation is restricted to `wasm32` via `@target(os: "wasm")` and pruned on native hosts.
+pub extern service WebJsAbi {
+    @target(os: "wasm")
+    fn value_op(op: u32, a: u32, b: u32, c: u32, num: f64) -> f64 = "tinto_bjs_value_op"
+
+    @target(os: "wasm")
+    fn write_bytes(op: u32, a: u32, data: [u8], num: f64) -> f64 = "tinto_bjs_write_bytes"
+
+    @target(os: "wasm")
+    fn read_bytes(op: u32, a: u32, mut dst: [u8], num: f64) -> f64 = "tinto_bjs_read_bytes"
+}

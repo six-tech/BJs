@@ -1,0 +1,752 @@
+namespace bquickjs
+
+priv fn app_diag_kind_to_i32(kind: bjs.JsDiagnosticKind) -> i32 {
+    match kind {
+        .Syntax => 0
+        .Semantic => 1
+        .TypeStrip => 2
+        .Regex => 3
+        .FuelExhausted => 4
+        .MemoryLimit => 5
+        .StackOverflow => 6
+        .RuntimeThrow => 7
+        .CyclicImport => 8
+        .MissingModule => 9
+        .CapDenied => 10
+        .HostError => 11
+    }
+}
+
+priv fn app_val_tag_from_i32(code: i32) -> bjs.JsValTag {
+    match code {
+        0 => .Undefined
+        1 => .Null
+        2 => .Bool
+        3 => .Int32
+        4 => .Float64
+        5 => .String
+        6 => .Symbol
+        7 => .BigInt
+        8 => .Object
+        9 => .Function
+        10 => .ArrayBuffer
+        11 => .TypedArray
+        12 => .NativeObject
+        _ => .Other
+    }
+}
+
+priv fn app_call_kind_from_i32(code: i32) -> bjs.HostCallKind {
+    match code {
+        0 => .Construct
+        1 => .Method
+        2 => .Getter
+        3 => .Setter
+        4 => .Call
+        5 => .ModuleResolve
+        _ => .PackedOp
+    }
+}
+
+priv fn app_member_kind_to_u8(kind: bjs.NativeMemberKind) -> u8 {
+    match kind {
+        .Method => 0
+        .Getter => 1
+        .Setter => 2
+        .GetterSetter => 3
+        .StaticMethod => 4
+    }
+}
+
+priv fn app_read_u32_le(data: [u8], offset: u64) -> u32 {
+    let b0 = data[offset].to_u32()
+    let b1 = data[offset + 1].to_u32() << 8
+    let b2 = data[offset + 2].to_u32() << 16
+    let b3 = data[offset + 3].to_u32() << 24
+    b0 | b1 | b2 | b3
+}
+
+priv fn app_read_u64_le(data: [u8], offset: u64) -> u64 {
+    let lo = app_read_u32_le(data, offset).to_u64()
+    let hi = app_read_u32_le(data, offset + 4).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn app_pack_val_ids(values: [bjs.JsValId]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(values.len() * 8)
+    for v in values {
+        out.push_u64_le(v.raw)
+    }
+    out
+}
+
+priv fn app_pack_class_desc(desc: bjs.NativeClassDesc) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let mut_flags: u8 = 0
+    if desc.callable {
+        mut_flags |= 1
+    }
+    if desc.constructible {
+        mut_flags |= 2
+    }
+    if desc.install_global {
+        mut_flags |= 4
+    }
+    out.push_byte(mut_flags)
+    out.push_u32_le(desc.name.len().to_u32())
+    out.push_str(desc.name)
+    out.push_u32_le(desc.members.len().to_u32())
+    for m in desc.members {
+        out.push_byte(app_member_kind_to_u8(m.kind))
+        out.push_u32_le(m.member_id)
+        out.push_u32_le(m.arity)
+        out.push_u32_le(m.name.len().to_u32())
+        out.push_str(m.name)
+    }
+    out
+}
+
+priv fn app_read_out_bytes(handle: u64, byte_len: u64) -> Vec<u8> needs { QuickJsTier2Abi } {
+    if byte_len == 0 {
+        return []
+    }
+    let buf = zero_bytes(byte_len)
+    let copied = QuickJsTier2Abi.out_copy(handle, mut buf.slice_mut(0, byte_len))
+    let n = std.num.min(copied, buf.len())
+    if n < buf.len() {
+        buf.truncate(n)
+    }
+    buf
+}
+
+priv fn app_read_out_str(handle: u64, byte_len: u64) -> str needs { QuickJsTier2Abi } {
+    if byte_len == 0 {
+        return ""
+    }
+    if byte_len <= 256u64 {
+        let stack_buf: [u8; 256] = [0u8; 256]
+        let copied = QuickJsTier2Abi.out_copy(handle, mut stack_buf)
+        let n = std.num.min(copied, 256u64)
+        return bytes_to_str_lossy(stack_buf[0..n])
+    }
+    let buf = app_read_out_bytes(handle, byte_len)
+    bytes_to_str_lossy(buf.view_of())
+}
+
+priv fn app_read_diag_field(handle: u64, field: i32) -> Option<str> needs { QuickJsTier2Abi } {
+    let need = QuickJsTier2Abi.diag_len(handle, field)
+    if need == 0 {
+        return .None
+    }
+    if need <= 256u64 {
+        let stack_buf: [u8; 256] = [0u8; 256]
+        let copied = QuickJsTier2Abi.diag_copy(handle, field, mut stack_buf)
+        let n = std.num.min(copied, 256u64)
+        return .Some(bytes_to_str_lossy(stack_buf[0..n]))
+    }
+    let buf = zero_bytes(need)
+    let copied = QuickJsTier2Abi.diag_copy(handle, field, mut buf.slice_mut(0, need))
+    let n = std.num.min(copied, buf.len())
+    .Some(bytes_to_str_lossy(buf.view_of()[0..n]))
+}
+
+priv fn app_read_diagnostic(handle: u64) -> bjs.JsDiagnostic needs { QuickJsTier2Abi } {
+    let kind_code: i32 = 7
+    let has_line: i32 = 0
+    let line_val: u32 = 0
+    let has_col: i32 = 0
+    let col_val: u32 = 0
+    let _rc = QuickJsTier2Abi.diag_meta(
+        handle,
+        mut kind_code,
+        mut has_line,
+        mut line_val,
+        mut has_col,
+        mut col_val
+    )
+    let msg = app_read_diag_field(handle, 0) ?? "JavaScript execution failed"
+    let spec = app_read_diag_field(handle, 1)
+    let stack = app_read_diag_field(handle, 2)
+    let line: Option<u32> = if has_line != 0 { .Some(line_val) } else { .None }
+    let col: Option<u32> = if has_col != 0 { .Some(col_val) } else { .None }
+    bjs.JsDiagnostic {
+        kind: kind_from_i32(kind_code)
+        message: msg
+        specifier: spec
+        line: line
+        column: col
+        stack: stack
+    }
+}
+
+priv fn app_read_request(handle: u64) -> bjs.HostCallRequest needs { QuickJsTier2Abi } {
+    let kind_code: i32 = 1
+    let class_id_raw: u32 = 0
+    let host_id_raw: u64 = 0
+    let member_id: u32 = 0
+    let receiver_raw: u64 = 0
+    let argc: u32 = 0
+    let name_len: u64 = 0
+    let payload_len: u64 = 0
+    let _ok = QuickJsTier2Abi.req_meta(
+        handle,
+        mut kind_code,
+        mut class_id_raw,
+        mut host_id_raw,
+        mut member_id,
+        mut receiver_raw,
+        mut argc,
+        mut name_len,
+        mut payload_len
+    )
+    let args: Vec<bjs.JsValId> = Vec.with_capacity(argc.to_u64())
+    for i in 0u32..argc {
+        args.push(bjs.JsValId.new(QuickJsTier2Abi.req_arg(handle, i)))
+    }
+    let name: str = if name_len == 0 {
+        ""
+    } else if name_len <= 256u64 {
+        let stack_buf: [u8; 256] = [0u8; 256]
+        let copied = QuickJsTier2Abi.req_copy_name(handle, mut stack_buf)
+        let n = std.num.min(copied, 256u64)
+        bytes_to_str_lossy(stack_buf[0..n])
+    } else {
+        let buf = zero_bytes(name_len)
+        let copied = QuickJsTier2Abi.req_copy_name(handle, mut buf.slice_mut(0, name_len))
+        let n = std.num.min(copied, buf.len())
+        bytes_to_str_lossy(buf.view_of()[0..n])
+    }
+    let payload: Vec<u8> = if payload_len == 0 {
+        []
+    } else {
+        let buf = zero_bytes(payload_len)
+        let copied = QuickJsTier2Abi.req_copy_payload(handle, mut buf.slice_mut(0, payload_len))
+        let n = std.num.min(copied, buf.len())
+        if n < buf.len() {
+            buf.truncate(n)
+        }
+        buf
+    }
+    bjs.HostCallRequest {
+        kind: app_call_kind_from_i32(kind_code)
+        class_id: bjs.ClassId.new(class_id_raw)
+        host_id: bjs.HostObjectId.new(host_id_raw)
+        member_id
+        receiver: bjs.JsValId.new(receiver_raw)
+        args
+        name
+        payload
+    }
+}
+
+priv fn app_resume_with(handle: u64, reply: bjs.HostCallResult) -> i32 needs { QuickJsTier2Abi } {
+    let empty: [u8; 0] = []
+    match reply {
+        .Value(val) => QuickJsTier2Abi.resume(handle, 0, val.raw, 0, empty)
+        .Constructed { host_id } => QuickJsTier2Abi.resume(handle, 1, host_id.raw, 0, empty)
+        .Bytes(data) => QuickJsTier2Abi.resume(handle, 2, 0, 0, data.view_of())
+        .Throw(diag) => QuickJsTier2Abi.resume(handle, 3, 0, app_diag_kind_to_i32(diag.kind), diag.message)
+    }
+}
+
+priv fn app_pump_status(
+    handle: u64,
+    initial_status: i32,
+    dispatch: bjs.HostCallRequest -> bjs.HostCallResult
+) -> i32 needs { QuickJsTier2Abi } {
+    loop (status: i32 = initial_status) {
+        if status == 1 {
+            let req = app_read_request(handle)
+            let reply = dispatch(req)
+            let next_status = app_resume_with(handle, reply)
+            continue(next_status)
+        }
+        break status
+    }
+}
+
+priv fn app_pump_val(
+    handle: u64,
+    initial_status: i32,
+    dispatch: bjs.HostCallRequest -> bjs.HostCallResult
+) -> bjs.JsValId needs { QuickJsTier2Abi } fails { bjs.JsDiagnostic } {
+    let final_status = app_pump_status(handle, initial_status, dispatch)
+    if final_status == 0 {
+        return bjs.JsValId.new(QuickJsTier2Abi.result_val(handle))
+    }
+    fail app_read_diagnostic(handle)
+}
+
+priv fn app_config_flags(config: bjs.AppVmConfig) -> u32 {
+    let flags: u32 = 0
+    if config.harden { flags |= 1 }
+    if config.enable_promises { flags |= 2 }
+    if config.enable_date { flags |= 4 }
+    if config.enable_proxy { flags |= 8 }
+    if config.enable_bigint { flags |= 16 }
+    if config.enable_weakref { flags |= 32 }
+    if config.enable_dom_exception { flags |= 64 }
+    if config.enable_atob { flags |= 128 }
+    flags
+}
+
+/// QuickJS-NG v0.18.0 Tier 2 async application host implementing bjs.JsAppHost.
+/// Pure C23 runtime behind a coarse C-ABI: zero Rust, JIT off, zero LLRT.
+pub layer JsAppHost.QuickJs: bjs.JsAppHost needs { QuickJsTier2Abi } {
+    fn create_app(config: bjs.AppVmConfig) -> bjs.AppVmHandle fails { bjs.JsDiagnostic } {
+        let err_buf: [u8; 512] = [0u8; 512]
+        let err_len: u64 = 0
+        let err_kind: i32 = 11
+        let handle = QuickJsTier2Abi.create(
+            config.memory_limit,
+            config.stack_limit,
+            config.call_budget_ms,
+            app_config_flags(config),
+            mut err_buf,
+            mut err_len,
+            mut err_kind
+        )
+        if handle == 0 {
+            fail read_err_buf(err_kind, err_buf, err_len)
+        }
+        bjs.AppVmHandle.new(handle)
+    }
+
+    fn destroy_app(move vm: bjs.AppVmHandle) -> () {
+        let id = vm.into_id()
+        QuickJsTier2Abi.destroy(id)
+    }
+
+    fn stop_app(vm: bjs.AppVmHandle) -> () {
+        QuickJsTier2Abi.stop(vm.id())
+    }
+
+    fn is_oom(vm: bjs.AppVmHandle) -> bool {
+        QuickJsTier2Abi.is_oom(vm.id()) != 0
+    }
+
+    fn is_finalizing(vm: bjs.AppVmHandle) -> bool {
+        QuickJsTier2Abi.is_finalizing(vm.id()) != 0
+    }
+
+    fn set_call_budget_ms(vm: bjs.AppVmHandle, budget_ms: u64) -> () {
+        QuickJsTier2Abi.set_call_budget_ms(vm.id(), budget_ms)
+    }
+
+    fn run_gc(vm: bjs.AppVmHandle) -> () {
+        QuickJsTier2Abi.run_gc(vm.id())
+    }
+
+    fn drain_microtasks(
+        vm: bjs.AppVmHandle,
+        max_jobs: u32,
+        dispatch: bjs.HostCallRequest -> bjs.HostCallResult
+    ) -> bjs.DrainStatus fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let initial = QuickJsTier2Abi.drain_microtasks_begin(id, max_jobs)
+        let status = app_pump_status(id, initial, dispatch)
+        if status == 0 {
+            return .Idle
+        }
+        if status == 3 {
+            return .BudgetHit
+        }
+        if status == 4 {
+            return .UncaughtException(app_read_diagnostic(id))
+        }
+        fail app_read_diagnostic(id)
+    }
+
+    fn drain_rejections(vm: bjs.AppVmHandle) -> Vec<bjs.UnhandledRejection> {
+        let id = vm.id()
+        let total = QuickJsTier2Abi.drain_rejections_begin(id)
+        if total < 4 {
+            return []
+        }
+        let raw = app_read_out_bytes(id, total)
+        let bytes = raw.view_of()
+        if bytes.len() < 4 {
+            return []
+        }
+        let count = app_read_u32_le(bytes, 0).to_u64()
+        let out: Vec<bjs.UnhandledRejection> = Vec.with_capacity(count)
+        let pos: u64 = 4
+        for _i in 0..count {
+            if pos + 4 > bytes.len() {
+                break
+            }
+            let msg_len = app_read_u32_le(bytes, pos).to_u64()
+            pos += 4
+            if pos + msg_len + 5 > bytes.len() {
+                break
+            }
+            let msg = bytes_to_str_lossy(bytes[pos..(pos + msg_len)])
+            pos += msg_len
+            let has_stack = bytes[pos] != 0
+            pos += 1
+            let stack_len = app_read_u32_le(bytes, pos).to_u64()
+            pos += 4
+            if pos + stack_len > bytes.len() {
+                break
+            }
+            let stack: Option<str> = if has_stack && stack_len > 0 {
+                .Some(bytes_to_str_lossy(bytes[pos..(pos + stack_len)]))
+            } else {
+                .None
+            }
+            pos += stack_len
+            out.push(bjs.UnhandledRejection { message: msg, stack })
+        }
+        out
+    }
+
+    fn register_class(vm: bjs.AppVmHandle, desc: bjs.NativeClassDesc) -> bjs.ClassId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let packed = app_pack_class_desc(desc)
+        let class_id_raw: u32 = 0
+        let rc = QuickJsTier2Abi.register_class(id, packed.view_of(), mut class_id_raw)
+        if rc != 0 {
+            fail app_read_diagnostic(id)
+        }
+        bjs.ClassId.new(class_id_raw)
+    }
+
+    fn new_native_object(vm: bjs.AppVmHandle, class_id: bjs.ClassId, host_id: bjs.HostObjectId) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let val_raw: u64 = 0
+        let rc = QuickJsTier2Abi.new_native_object(id, class_id.raw, host_id.raw, mut val_raw)
+        if rc != 0 {
+            fail app_read_diagnostic(id)
+        }
+        bjs.JsValId.new(val_raw)
+    }
+
+    fn wrap_or_get_native_object(vm: bjs.AppVmHandle, class_id: bjs.ClassId, host_id: bjs.HostObjectId) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let val_raw: u64 = 0
+        let rc = QuickJsTier2Abi.wrap_or_get_native_object(id, class_id.raw, host_id.raw, mut val_raw)
+        if rc != 0 {
+            fail app_read_diagnostic(id)
+        }
+        bjs.JsValId.new(val_raw)
+    }
+
+    fn get_native_host_id(vm: bjs.AppVmHandle, val: bjs.JsValId, class_id: bjs.ClassId) -> Option<bjs.HostObjectId> {
+        let out_host: u64 = 0
+        let found = QuickJsTier2Abi.get_native_host_id(vm.id(), val.raw, class_id.raw, mut out_host)
+        if found != 0 { .Some(bjs.HostObjectId.new(out_host)) } else { .None }
+    }
+
+    fn set_gc_refs(vm: bjs.AppVmHandle, host_id: bjs.HostObjectId, children: [bjs.JsValId]) -> () fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let packed = app_pack_val_ids(children)
+        let rc = QuickJsTier2Abi.set_gc_refs(id, host_id.raw, packed.view_of())
+        if rc != 0 {
+            fail app_read_diagnostic(id)
+        }
+    }
+
+    fn drain_finalized(vm: bjs.AppVmHandle) -> Vec<bjs.FinalizedObject> {
+        let id = vm.id()
+        let total = QuickJsTier2Abi.drain_finalized_begin(id)
+        if total < 12 {
+            return []
+        }
+        let raw = app_read_out_bytes(id, total)
+        let bytes = raw.view_of()
+        let count = bytes.len() / 12
+        let out: Vec<bjs.FinalizedObject> = Vec.with_capacity(count)
+        for i in 0..count {
+            let off = i * 12
+            let cid = app_read_u32_le(bytes, off)
+            let hid = app_read_u64_le(bytes, off + 4)
+            out.push(bjs.FinalizedObject {
+                class_id: bjs.ClassId.new(cid)
+                host_id: bjs.HostObjectId.new(hid)
+            })
+        }
+        out
+    }
+
+    fn dup_val(vm: bjs.AppVmHandle, val: bjs.JsValId) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let out_raw: u64 = 0
+        let rc = QuickJsTier2Abi.dup_val(id, val.raw, mut out_raw)
+        if rc != 0 {
+            fail app_read_diagnostic(id)
+        }
+        bjs.JsValId.new(out_raw)
+    }
+
+    fn free_val(vm: bjs.AppVmHandle, val: bjs.JsValId) -> () {
+        QuickJsTier2Abi.free_val(vm.id(), val.raw)
+    }
+
+    fn val_tag(vm: bjs.AppVmHandle, val: bjs.JsValId) -> bjs.JsValTag {
+        app_val_tag_from_i32(QuickJsTier2Abi.val_tag(vm.id(), val.raw))
+    }
+
+    fn same_value(vm: bjs.AppVmHandle, a: bjs.JsValId, b: bjs.JsValId) -> bool {
+        QuickJsTier2Abi.same_value(vm.id(), a.raw, b.raw) != 0
+    }
+
+    fn new_undefined(vm: bjs.AppVmHandle) -> bjs.JsValId {
+        let _id = vm.id()
+        bjs.JsValId.new(0)
+    }
+
+    fn new_null(vm: bjs.AppVmHandle) -> bjs.JsValId {
+        let _id = vm.id()
+        bjs.JsValId.new(1)
+    }
+
+    fn new_bool(vm: bjs.AppVmHandle, value: bool) -> bjs.JsValId {
+        let _id = vm.id()
+        if value { bjs.JsValId.new(3) } else { bjs.JsValId.new(2) }
+    }
+
+    fn new_i32(vm: bjs.AppVmHandle, value: i32) -> bjs.JsValId {
+        bjs.JsValId.new(QuickJsTier2Abi.new_i32(vm.id(), value))
+    }
+
+    fn new_f64(vm: bjs.AppVmHandle, value: f64) -> bjs.JsValId {
+        bjs.JsValId.new(QuickJsTier2Abi.new_f64(vm.id(), value))
+    }
+
+    fn new_str(vm: bjs.AppVmHandle, value: str) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let out_raw: u64 = 0
+        let rc = QuickJsTier2Abi.new_str(id, value, mut out_raw)
+        if rc != 0 {
+            fail app_read_diagnostic(id)
+        }
+        bjs.JsValId.new(out_raw)
+    }
+
+    fn as_bool(vm: bjs.AppVmHandle, val: bjs.JsValId) -> Option<bool> {
+        let out_b: i32 = 0
+        let found = QuickJsTier2Abi.as_bool(vm.id(), val.raw, mut out_b)
+        if found != 0 { .Some(out_b != 0) } else { .None }
+    }
+
+    fn as_i32(vm: bjs.AppVmHandle, val: bjs.JsValId) -> Option<i32> {
+        let out_i: i32 = 0
+        let found = QuickJsTier2Abi.as_i32(vm.id(), val.raw, mut out_i)
+        if found != 0 { .Some(out_i) } else { .None }
+    }
+
+    fn as_f64(vm: bjs.AppVmHandle, val: bjs.JsValId) -> Option<f64> {
+        let out_f: f64 = 0.0
+        let found = QuickJsTier2Abi.as_f64(vm.id(), val.raw, mut out_f)
+        if found != 0 { .Some(out_f) } else { .None }
+    }
+
+    fn as_str(vm: bjs.AppVmHandle, val: bjs.JsValId) -> Option<str> fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let is_str: i32 = 0
+        let str_len: u64 = 0
+        let rc = QuickJsTier2Abi.as_str_begin(id, val.raw, mut is_str, mut str_len)
+        if rc != 0 {
+            fail app_read_diagnostic(id)
+        }
+        if is_str == 0 {
+            return .None
+        }
+        .Some(app_read_out_str(id, str_len))
+    }
+
+    fn get_prop(vm: bjs.AppVmHandle, obj: bjs.JsValId, key: str) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let out_raw: u64 = 0
+        let rc = QuickJsTier2Abi.get_prop(id, obj.raw, key, mut out_raw)
+        if rc != 0 {
+            fail app_read_diagnostic(id)
+        }
+        bjs.JsValId.new(out_raw)
+    }
+
+    fn set_prop(vm: bjs.AppVmHandle, obj: bjs.JsValId, key: str, val: bjs.JsValId) -> () fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let rc = QuickJsTier2Abi.set_prop(id, obj.raw, key, val.raw)
+        if rc != 0 {
+            fail app_read_diagnostic(id)
+        }
+    }
+
+    fn eval_script(
+        vm: bjs.AppVmHandle,
+        filename: str,
+        source: str,
+        dispatch: bjs.HostCallRequest -> bjs.HostCallResult
+    ) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let initial = QuickJsTier2Abi.eval_script_begin(id, filename, source)
+        app_pump_val(id, initial, dispatch)?
+    }
+
+    fn eval_module_app(
+        vm: bjs.AppVmHandle,
+        specifier: str,
+        source: str,
+        dispatch: bjs.HostCallRequest -> bjs.HostCallResult
+    ) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let initial = QuickJsTier2Abi.eval_module_begin(id, specifier, source)
+        app_pump_val(id, initial, dispatch)?
+    }
+
+    fn call_fn(
+        vm: bjs.AppVmHandle,
+        callee: bjs.JsValId,
+        receiver: bjs.JsValId,
+        args: [bjs.JsValId],
+        dispatch: bjs.HostCallRequest -> bjs.HostCallResult
+    ) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let packed = app_pack_val_ids(args)
+        let initial = QuickJsTier2Abi.call_fn_begin(id, callee.raw, receiver.raw, packed.view_of())
+        app_pump_val(id, initial, dispatch)?
+    }
+
+    fn byte_length(vm: bjs.AppVmHandle, val: bjs.JsValId) -> Option<u64> {
+        let out_len: u64 = 0
+        let found = QuickJsTier2Abi.byte_length(vm.id(), val.raw, mut out_len)
+        if found != 0 { .Some(out_len) } else { .None }
+    }
+
+    fn copy_bytes_from_val(vm: bjs.AppVmHandle, val: bjs.JsValId, mut dst: [u8]) -> u64 fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let copied: u64 = 0
+        let rc = QuickJsTier2Abi.copy_bytes(id, val.raw, mut dst, mut copied)
+        if rc != 0 {
+            fail app_read_diagnostic(id)
+        }
+        copied
+    }
+
+    fn new_uint8_array_from_slice(vm: bjs.AppVmHandle, data: [u8]) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let out_raw: u64 = 0
+        let rc = QuickJsTier2Abi.new_uint8_array(id, data, mut out_raw)
+        if rc != 0 {
+            fail app_read_diagnostic(id)
+        }
+        bjs.JsValId.new(out_raw)
+    }
+
+    fn new_array_buffer_from_slice(vm: bjs.AppVmHandle, data: [u8]) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let out_raw: u64 = 0
+        let rc = QuickJsTier2Abi.new_array_buffer(id, data, mut out_raw)
+        if rc != 0 {
+            fail app_read_diagnostic(id)
+        }
+        bjs.JsValId.new(out_raw)
+    }
+
+    fn submit_packed_ops(
+        vm: bjs.AppVmHandle,
+        ops: [u8],
+        dispatch: bjs.HostCallRequest -> bjs.HostCallResult
+    ) -> Vec<u8> fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let initial = QuickJsTier2Abi.submit_packed_ops_begin(id, ops)
+        let status = app_pump_status(id, initial, dispatch)
+        if status != 0 {
+            fail app_read_diagnostic(id)
+        }
+        let need = QuickJsTier2Abi.out_len(id)
+        app_read_out_bytes(id, need)
+    }
+
+    fn bytecode_version() -> str {
+        let stack_buf: [u8; 128] = [0u8; 128]
+        let len = QuickJsTier2Abi.bytecode_version(mut stack_buf)
+        let n = std.num.min(len, 128u64)
+        bytes_to_str_lossy(stack_buf[0..n])
+    }
+
+    fn compile_bytecode(source: str, filename: str, strip: bjs.BytecodeStrip) -> Vec<u8> fails { bjs.JsDiagnostic } {
+        let strip_i: i32 = match strip {
+            .Nothing => 0
+            .Source => 1
+            .All => 2
+        }
+        let init_cap = std.num.max(4096u64, source.len() * 4u64 + 512u64)
+        let buf = zero_bytes(init_cap)
+        let out_len: u64 = 0
+        let err_buf: [u8; 512] = [0u8; 512]
+        let err_len: u64 = 0
+        let err_kind: i32 = 0
+        let rc = QuickJsTier2Abi.compile_bytecode(
+            source,
+            filename,
+            strip_i,
+            mut buf.slice_mut(0, init_cap),
+            mut out_len,
+            mut err_buf,
+            mut err_len,
+            mut err_kind
+        )
+        if rc == 0 {
+            if out_len < buf.len() {
+                buf.truncate(out_len)
+            }
+            return buf
+        }
+        if rc == 5 && out_len > 0 {
+            let grown = zero_bytes(out_len)
+            let out_len2: u64 = 0
+            let rc2 = QuickJsTier2Abi.compile_bytecode(
+                source,
+                filename,
+                strip_i,
+                mut grown.slice_mut(0, out_len),
+                mut out_len2,
+                mut err_buf,
+                mut err_len,
+                mut err_kind
+            )
+            if rc2 == 0 {
+                if out_len2 < grown.len() {
+                    grown.truncate(out_len2)
+                }
+                return grown
+            }
+        }
+        fail read_err_buf(err_kind, err_buf, err_len)
+    }
+
+    fn eval_bytecode(
+        vm: bjs.AppVmHandle,
+        bytes: [u8],
+        dispatch: bjs.HostCallRequest -> bjs.HostCallResult
+    ) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let initial = QuickJsTier2Abi.eval_bytecode_begin(id, bytes)
+        app_pump_val(id, initial, dispatch)?
+    }
+
+    fn load_chunk(
+        vm: bjs.AppVmHandle,
+        specifier: str,
+        payload: [u8],
+        kind: bjs.ChunkPayloadKind,
+        dispatch: bjs.HostCallRequest -> bjs.HostCallResult
+    ) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let id = vm.id()
+        let kind_i: i32 = match kind {
+            .Source => 0
+            .Bytecode => 1
+        }
+        let initial = QuickJsTier2Abi.load_chunk_begin(id, specifier, payload, kind_i)
+        app_pump_val(id, initial, dispatch)?
+    }
+
+    fn invalidate_module_cache(vm: bjs.AppVmHandle, specifier: str) -> () {
+        QuickJsTier2Abi.invalidate_module_cache(vm.id(), specifier)
+    }
+}
+
+/// Convenience bundle wiring Tier 1/2 QuickJS ABIs and JsAppHost.QuickJs together.
+pub bundle QuickJsApp = { QuickJsAbi, QuickJsTier2Abi, JsAppHost.QuickJs }

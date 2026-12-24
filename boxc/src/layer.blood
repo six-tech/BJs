@@ -1,12 +1,19 @@
 namespace boxc
 
-priv const FLAG_SOURCE_MAP: u32 = 1
-priv const FLAG_INSTRUMENT_STACK_CHECKS: u32 = 2
-
 priv fn lang_tag(lang: bjs.SourceLang) -> u32 {
     match lang {
         .JavaScript => 0
         .TypeScript => 1
+        .Jsx => 2
+        .Tsx => 3
+    }
+}
+
+priv fn jsx_runtime_tag(runtime: bjs.JsxRuntimeKind) -> u32 {
+    match runtime {
+        .Preserve => 0
+        .Classic => 1
+        .Automatic => 2
     }
 }
 
@@ -33,6 +40,16 @@ priv fn opt_u32_field(obj: std.json.Cursor, key: str) -> Option<u32> fails { std
         .Some(val) => match val.kind()? {
             .Null => .None
             _ => .Some(val.as_u64()?.to_u32())
+        }
+    }
+}
+
+priv fn opt_str_field(obj: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    match obj.opt_field(key)? {
+        .None => .None
+        .Some(val) => match val.kind()? {
+            .Null => .None
+            _ => .Some(val.as_str()?)
         }
     }
 }
@@ -108,6 +125,7 @@ priv fn parse_compile_envelope(json: str) -> bjs.CompiledOutput fails { bjs.JsDi
             let root_names: Vec<str> = read_str_array(root, "root_names")?
             let insertions: Vec<bjs.TextInsertion> = read_insertions(root)?
             let mappings: Vec<bjs.SourceMapping> = read_mappings(root)?
+            let source_map_json: Option<str> = opt_str_field(root, "source_map_json")?
             .Ok(bjs.CompiledOutput {
                 code
                 imports
@@ -115,6 +133,7 @@ priv fn parse_compile_envelope(json: str) -> bjs.CompiledOutput fails { bjs.JsDi
                 root_names
                 insertions
                 mappings
+                source_map_json
             })
         }
     } catch {
@@ -124,6 +143,46 @@ priv fn parse_compile_envelope(json: str) -> bjs.CompiledOutput fails { bjs.JsDi
         .Ok(out) => out
         .Err(diag) => fail diag
     }
+}
+
+priv fn encode_compile_v2_request(
+    source: str,
+    lang: bjs.SourceLang,
+    options: bjs.CompileOptions,
+) -> std.bytes.Bytes {
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(source.len() + 256)
+    req.push_str("{\"source\":")
+    push_json_str(mut req, source)
+    req.push_str(",\"lang\":")
+    req.push_u64(lang_tag(lang).to_u64())
+    req.push_str(",\"source_map\":")
+    push_json_bool(mut req, options.source_map)
+    req.push_str(",\"instrument_stack_checks\":")
+    push_json_bool(mut req, options.instrument_stack_checks)
+    req.push_str(",\"freeze_specifier\":")
+    push_json_opt_str(mut req, options.freeze_specifier)
+    req.push_str(",\"jsx\":{\"runtime\":")
+    req.push_u64(jsx_runtime_tag(options.jsx.runtime).to_u64())
+    req.push_str(",\"pragma\":")
+    push_json_opt_str(mut req, options.jsx.pragma)
+    req.push_str(",\"pragma_frag\":")
+    push_json_opt_str(mut req, options.jsx.pragma_frag)
+    req.push_str(",\"import_source\":")
+    push_json_opt_str(mut req, options.jsx.import_source)
+    req.push_str(",\"development\":")
+    push_json_bool(mut req, options.jsx.development)
+    req.push_str("},\"filename\":")
+    push_json_opt_str(mut req, options.filename)
+    req.push_str(",\"emit_v3_sourcemap\":")
+    push_json_bool(mut req, options.emit_v3_sourcemap)
+    req.push_str(",\"allow_dynamic_import\":")
+    push_json_bool(mut req, options.allow_dynamic_import)
+    req.push_str(",\"minify\":")
+    push_json_bool(mut req, options.minify)
+    req.push_str(",\"ascii_only\":")
+    push_json_bool(mut req, options.ascii_only)
+    req.push_str("}")
+    req
 }
 
 /// OXC 0.153.0 implementation of bjs.TsCompiler backed by boxc_native cdylib.
@@ -139,18 +198,8 @@ pub layer TsCompiler.Oxc: bjs.TsCompiler needs { BoxcFfi } {
     }
 
     fn compile_module(source: str, lang: bjs.SourceLang, options: bjs.CompileOptions) -> bjs.CompiledOutput fails { bjs.JsDiagnostic } {
-        let flags: u32 = 0
-        if options.source_map {
-            flags |= FLAG_SOURCE_MAP
-        }
-        if options.instrument_stack_checks {
-            flags |= FLAG_INSTRUMENT_STACK_CHECKS
-        }
-        let freeze_spec: str = match options.freeze_specifier {
-            .Some(spec) => spec
-            .None => ""
-        }
-        match BoxcFfi.compile_module(source, lang_tag(lang), flags, freeze_spec) {
+        let req: std.bytes.Bytes = encode_compile_v2_request(source, lang, options)
+        match BoxcFfi.compile_module_v2(req) {
             .None => fail bjs.JsDiagnostic.new(.HostError, "boxc_native returned null compile buffer")
             .Some(buf) => {
                 let json: str = read_and_free_buf(buf)?

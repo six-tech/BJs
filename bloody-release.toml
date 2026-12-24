@@ -1,5 +1,5 @@
 # BloodyRelease configuration for BJs.
-# Keeps all 3 workspace members aligned on a single vX.Y.Z tag;
+# Keeps all 4 workspace members aligned on a single vX.Y.Z tag;
 # existing `.github/workflows/release.yml` builds native artifacts and publishes GitHub Releases.
 
 [workspace]
@@ -28,4 +28,8 @@ version_group = "bjs"
 
 [[package]]
 name = "boxc"
+version_group = "bjs"
+
+[[package]]
+name = "bjs_web"
 version_group = "bjs"

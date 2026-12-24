@@ -36,6 +36,8 @@ pub fn EngineHandle.into_id(move h: EngineHandle) -> u64 {
 pub enum SourceLang {
     JavaScript
     TypeScript
+    Jsx
+    Tsx
 }
 
 /// Source text and language of an ES module registered with a JsEngine.
@@ -54,6 +56,16 @@ pub fn ModuleSource.typescript(code: str) -> ModuleSource {
     ModuleSource { lang: .TypeScript, code: code.clone() }
 }
 
+/// Constructs a JSX module source descriptor.
+pub fn ModuleSource.jsx(code: str) -> ModuleSource {
+    ModuleSource { lang: .Jsx, code: code.clone() }
+}
+
+/// Constructs a TSX module source descriptor.
+pub fn ModuleSource.tsx(code: str) -> ModuleSource {
+    ModuleSource { lang: .Tsx, code: code.clone() }
+}
+
 /// Export metadata for a host-provided native JS module.
 pub struct NativeExportDesc {
     pub name: str
@@ -70,11 +82,34 @@ pub struct HostError {
     pub message: str
 }
 
+/// JSX transform mode used during module compilation.
+@derive(Copy, Eq)
+pub enum JsxRuntimeKind {
+    Preserve
+    Classic
+    Automatic
+}
+
+/// Configuration controlling JSX lowering in TsCompiler.compile_module.
+pub struct JsxConfig {
+    pub runtime: JsxRuntimeKind = .Preserve
+    pub pragma: Option<str> = .None
+    pub pragma_frag: Option<str> = .None
+    pub import_source: Option<str> = .None
+    pub development: bool = false
+}
+
 /// Options controlling TsCompiler module compilation.
 pub struct CompileOptions {
     pub source_map: bool = false
     pub instrument_stack_checks: bool = false
     pub freeze_specifier: Option<str> = .None
+    pub jsx: JsxConfig = JsxConfig {}
+    pub filename: Option<str> = .None
+    pub emit_v3_sourcemap: bool = false
+    pub allow_dynamic_import: bool = false
+    pub minify: bool = false
+    pub ascii_only: bool = false
 }
 
 /// One 0-based source-map segment mapping generated coordinates back to authored coordinates.
@@ -102,6 +137,7 @@ pub struct CompiledOutput {
     pub root_names: Vec<str> = []
     pub insertions: Vec<TextInsertion> = []
     pub mappings: Vec<SourceMapping> = []
+    pub source_map_json: Option<str> = .None
 }
 
 /// Constructs a CompiledOutput containing only generated code.

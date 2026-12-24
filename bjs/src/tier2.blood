@@ -1,0 +1,238 @@
+namespace bjs
+
+/// Opaque, must-consume handle identifying a Tier 2 async JS application VM instance.
+pub linear struct AppVmHandle {
+    pub id: u64
+}
+
+/// Wraps a backend-assigned numeric app VM handle identifier.
+pub fn AppVmHandle.new(id: u64) -> AppVmHandle {
+    AppVmHandle { id }
+}
+
+/// Reads the backend-assigned app VM handle identifier without consuming the handle.
+pub fn AppVmHandle.id(vm: AppVmHandle) -> u64 {
+    vm.id
+}
+
+/// Consumes the app VM handle and returns its backend-assigned identifier.
+pub fn AppVmHandle.into_id(move vm: AppVmHandle) -> u64 {
+    let AppVmHandle { id } = vm
+    id
+}
+
+/// Generational handle referencing a JS value rooted in an AppVmHandle.
+@derive(Copy, Eq)
+pub struct JsValId {
+    pub raw: u64
+}
+
+/// Constructs a JsValId from a backend-assigned raw handle value.
+pub fn JsValId.new(raw: u64) -> JsValId {
+    JsValId { raw }
+}
+
+/// Identifier for a native JS class registered on an AppVmHandle.
+@derive(Copy, Eq)
+pub struct ClassId {
+    pub raw: u32
+}
+
+/// Constructs a ClassId from a backend-assigned raw class identifier.
+pub fn ClassId.new(raw: u32) -> ClassId {
+    ClassId { raw }
+}
+
+/// Opaque host-side object identifier bound to a native JS wrapper object.
+@derive(Copy, Eq)
+pub struct HostObjectId {
+    pub raw: u64
+}
+
+/// Constructs a HostObjectId from a host-assigned numeric identifier.
+pub fn HostObjectId.new(raw: u64) -> HostObjectId {
+    HostObjectId { raw }
+}
+
+/// Resource limits and intrinsic feature switches for creating a Tier 2 JsAppHost VM.
+@derive(Copy, Eq)
+pub struct AppVmConfig {
+    pub memory_limit: u64 = 67_108_864
+    pub stack_limit: u64 = 2_097_152
+    pub call_budget_ms: u64 = 5_000
+    pub harden: bool = false
+    pub enable_promises: bool = true
+    pub enable_date: bool = true
+    pub enable_proxy: bool = true
+    pub enable_bigint: bool = true
+    pub enable_weakref: bool = true
+    pub enable_dom_exception: bool = true
+    pub enable_atob: bool = true
+}
+
+/// Debug/source metadata stripping mode for precompiled JS bytecode.
+@derive(Copy, Eq)
+pub enum BytecodeStrip {
+    Nothing
+    Source
+    All
+}
+
+/// Payload encoding passed to JsAppHost.load_chunk.
+@derive(Copy, Eq)
+pub enum ChunkPayloadKind {
+    Source
+    Bytecode
+}
+
+/// Outcome of draining pending microtask jobs in JsAppHost.drain_microtasks.
+pub enum DrainStatus {
+    Idle
+    BudgetHit
+    UncaughtException(JsDiagnostic)
+}
+
+/// High-level runtime type tag of a JS value referenced by JsValId.
+@derive(Copy, Eq)
+pub enum JsValTag {
+    Undefined
+    Null
+    Bool
+    Int32
+    Float64
+    String
+    Symbol
+    BigInt
+    Object
+    Function
+    ArrayBuffer
+    TypedArray
+    NativeObject
+    Other
+}
+
+/// Kind of member installed on a native JS class prototype or constructor.
+@derive(Copy, Eq)
+pub enum NativeMemberKind {
+    Method
+    Getter
+    Setter
+    GetterSetter
+    StaticMethod
+}
+
+/// Descriptor for one method, getter, or setter on a native JS class.
+pub struct NativeMemberDesc {
+    pub name: str
+    pub kind: NativeMemberKind = .Method
+    pub member_id: u32 = 0
+    pub arity: u32 = 0
+}
+
+/// Descriptor for registering an opaque native class on an AppVmHandle.
+pub struct NativeClassDesc {
+    pub name: str
+    pub callable: bool = false
+    pub constructible: bool = false
+    pub install_global: bool = false
+    pub members: Vec<NativeMemberDesc> = []
+}
+
+/// Reason a synchronous JS-to-host callback was triggered on the coroutine trampoline.
+@derive(Copy, Eq)
+pub enum HostCallKind {
+    Construct
+    Method
+    Getter
+    Setter
+    Call
+    ModuleResolve
+    PackedOp
+}
+
+/// Request delivered to the Blood dispatch callback during Tier 2 JS execution.
+pub struct HostCallRequest {
+    pub kind: HostCallKind
+    pub class_id: ClassId = ClassId { raw: 0 }
+    pub host_id: HostObjectId = HostObjectId { raw: 0 }
+    pub member_id: u32 = 0
+    pub receiver: JsValId = JsValId { raw: 0 }
+    pub args: Vec<JsValId> = []
+    pub name: str = ""
+    pub payload: Vec<u8> = []
+}
+
+/// Response returned by a Blood dispatch callback to resume Tier 2 JS execution.
+pub enum HostCallResult {
+    Value(JsValId)
+    Constructed { host_id: HostObjectId }
+    Bytes(Vec<u8>)
+    Throw(JsDiagnostic)
+}
+
+/// Record of a native JS wrapper object finalized by the JS garbage collector.
+@derive(Copy, Eq)
+pub struct FinalizedObject {
+    pub class_id: ClassId
+    pub host_id: HostObjectId
+}
+
+/// Record of a JS Promise rejection that remained unhandled at turn end.
+@derive(Eq)
+pub struct UnhandledRejection {
+    pub message: str
+    pub stack: Option<str> = .None
+}
+
+/// Opt-in Tier 2 async application JS runtime service (native QuickJS-NG or browser bridge).
+pub service JsAppHost {
+    fn create_app(config: AppVmConfig) -> AppVmHandle fails { JsDiagnostic }
+    fn destroy_app(move vm: AppVmHandle) -> ()
+    fn stop_app(vm: AppVmHandle) -> ()
+    fn is_oom(vm: AppVmHandle) -> bool
+    fn is_finalizing(vm: AppVmHandle) -> bool
+    fn set_call_budget_ms(vm: AppVmHandle, budget_ms: u64) -> ()
+    fn run_gc(vm: AppVmHandle) -> ()
+
+    fn drain_microtasks(vm: AppVmHandle, max_jobs: u32, dispatch: HostCallRequest -> HostCallResult) -> DrainStatus fails { JsDiagnostic }
+    fn drain_rejections(vm: AppVmHandle) -> Vec<UnhandledRejection>
+
+    fn register_class(vm: AppVmHandle, desc: NativeClassDesc) -> ClassId fails { JsDiagnostic }
+    fn new_native_object(vm: AppVmHandle, class_id: ClassId, host_id: HostObjectId) -> JsValId fails { JsDiagnostic }
+    fn wrap_or_get_native_object(vm: AppVmHandle, class_id: ClassId, host_id: HostObjectId) -> JsValId fails { JsDiagnostic }
+    fn get_native_host_id(vm: AppVmHandle, val: JsValId, class_id: ClassId) -> Option<HostObjectId>
+    fn set_gc_refs(vm: AppVmHandle, host_id: HostObjectId, children: [JsValId]) -> () fails { JsDiagnostic }
+    fn drain_finalized(vm: AppVmHandle) -> Vec<FinalizedObject>
+
+    fn dup_val(vm: AppVmHandle, val: JsValId) -> JsValId fails { JsDiagnostic }
+    fn free_val(vm: AppVmHandle, val: JsValId) -> ()
+    fn val_tag(vm: AppVmHandle, val: JsValId) -> JsValTag
+    fn same_value(vm: AppVmHandle, a: JsValId, b: JsValId) -> bool
+    fn new_undefined(vm: AppVmHandle) -> JsValId
+    fn new_null(vm: AppVmHandle) -> JsValId
+    fn new_bool(vm: AppVmHandle, value: bool) -> JsValId
+    fn new_i32(vm: AppVmHandle, value: i32) -> JsValId
+    fn new_f64(vm: AppVmHandle, value: f64) -> JsValId
+    fn new_str(vm: AppVmHandle, value: str) -> JsValId fails { JsDiagnostic }
+    fn as_bool(vm: AppVmHandle, val: JsValId) -> Option<bool>
+    fn as_i32(vm: AppVmHandle, val: JsValId) -> Option<i32>
+    fn as_f64(vm: AppVmHandle, val: JsValId) -> Option<f64>
+    fn as_str(vm: AppVmHandle, val: JsValId) -> Option<str> fails { JsDiagnostic }
+    fn get_prop(vm: AppVmHandle, obj: JsValId, key: str) -> JsValId fails { JsDiagnostic }
+    fn set_prop(vm: AppVmHandle, obj: JsValId, key: str, val: JsValId) -> () fails { JsDiagnostic }
+    fn eval_script(vm: AppVmHandle, filename: str, source: str, dispatch: HostCallRequest -> HostCallResult) -> JsValId fails { JsDiagnostic }
+    fn eval_module_app(vm: AppVmHandle, specifier: str, source: str, dispatch: HostCallRequest -> HostCallResult) -> JsValId fails { JsDiagnostic }
+    fn call_fn(vm: AppVmHandle, callee: JsValId, receiver: JsValId, args: [JsValId], dispatch: HostCallRequest -> HostCallResult) -> JsValId fails { JsDiagnostic }
+
+    fn byte_length(vm: AppVmHandle, val: JsValId) -> Option<u64>
+    fn copy_bytes_from_val(vm: AppVmHandle, val: JsValId, mut dst: [u8]) -> u64 fails { JsDiagnostic }
+    fn new_uint8_array_from_slice(vm: AppVmHandle, data: [u8]) -> JsValId fails { JsDiagnostic }
+    fn new_array_buffer_from_slice(vm: AppVmHandle, data: [u8]) -> JsValId fails { JsDiagnostic }
+    fn submit_packed_ops(vm: AppVmHandle, ops: [u8], dispatch: HostCallRequest -> HostCallResult) -> Vec<u8> fails { JsDiagnostic }
+
+    fn bytecode_version() -> str
+    fn compile_bytecode(source: str, filename: str, strip: BytecodeStrip) -> Vec<u8> fails { JsDiagnostic }
+    fn eval_bytecode(vm: AppVmHandle, bytes: [u8], dispatch: HostCallRequest -> HostCallResult) -> JsValId fails { JsDiagnostic }
+    fn load_chunk(vm: AppVmHandle, specifier: str, payload: [u8], kind: ChunkPayloadKind, dispatch: HostCallRequest -> HostCallResult) -> JsValId fails { JsDiagnostic }
+    fn invalidate_module_cache(vm: AppVmHandle, specifier: str) -> ()
+}

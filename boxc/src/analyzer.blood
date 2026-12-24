@@ -1,0 +1,260 @@
+namespace boxc
+
+priv fn parse_text_envelope(json: str) -> str fails { bjs.JsDiagnostic } {
+    let parsed: Result<str, bjs.JsDiagnostic> = try {
+        let root: std.json.Cursor = std.json.Cursor.new(json)
+        let ok: bool = root.field("ok")?.as_bool()?
+        if !ok {
+            let err: std.json.Cursor = root.field("error")?
+            .Err(parse_error_object(err)?)
+        } else {
+            .Ok(root.field("text")?.as_str()?)
+        }
+    } catch {
+        std.json.Bad { .. } => .Err(bjs.JsDiagnostic.new(.HostError, "malformed text JSON from boxc_native"))
+    }
+    match move parsed {
+        .Ok(text) => text
+        .Err(diag) => fail diag
+    }
+}
+
+priv fn parse_import_kind(raw: str) -> bjs.ImportKind {
+    match raw {
+        "static_import" => .StaticImport
+        "export_from" => .ExportFrom
+        "export_all" => .ExportAll
+        _ => .DynamicImport
+    }
+}
+
+priv fn parse_specifier_kind(raw: str) -> bjs.ImportSpecifierKind {
+    match raw {
+        "default" => .Default
+        "namespace" => .Namespace
+        _ => .Named
+    }
+}
+
+priv fn read_import_specifiers(entry: std.json.Cursor) -> Vec<bjs.ImportSpecifier> fails { std.json.Bad } {
+    let out: Vec<bjs.ImportSpecifier> = []
+    let arr: std.json.Cursor = entry.field("specifiers")?
+    while arr.next_elem()? is .Some(item) {
+        let kind_str: str = item.field("kind")?.as_str()?
+        let imported: str = item.field("imported")?.as_str()?
+        let local: str = item.field("local")?.as_str()?
+        let is_type: bool = item.field("is_type")?.as_bool()?
+        out.push(bjs.ImportSpecifier {
+            kind: parse_specifier_kind(kind_str)
+            imported
+            local
+            is_type
+        })
+    }
+    out
+}
+
+priv fn parse_import_scan_envelope(json: str) -> bjs.ImportScanResult fails { bjs.JsDiagnostic } {
+    let parsed: Result<bjs.ImportScanResult, bjs.JsDiagnostic> = try {
+        let root: std.json.Cursor = std.json.Cursor.new(json)
+        let ok: bool = root.field("ok")?.as_bool()?
+        if !ok {
+            let err: std.json.Cursor = root.field("error")?
+            .Err(parse_error_object(err)?)
+        } else {
+            let entries: Vec<bjs.ImportEntry> = []
+            let arr: std.json.Cursor = root.field("entries")?
+            while arr.next_elem()? is .Some(item) {
+                let kind_str: str = item.field("kind")?.as_str()?
+                let specifier: Option<str> = opt_str_field(item, "specifier")?
+                let is_type_only: bool = item.field("is_type_only")?.as_bool()?
+                let is_side_effect: bool = item.field("is_side_effect")?.as_bool()?
+                let is_dynamic_expr: bool = item.field("is_dynamic_expr")?.as_bool()?
+                let specifiers: Vec<bjs.ImportSpecifier> = read_import_specifiers(item)?
+                let span_start: u32 = item.field("span_start")?.as_u64()?.to_u32()
+                let span_end: u32 = item.field("span_end")?.as_u64()?.to_u32()
+                entries.push(bjs.ImportEntry {
+                    kind: parse_import_kind(kind_str)
+                    specifier
+                    is_type_only
+                    is_side_effect
+                    is_dynamic_expr
+                    specifiers
+                    span_start
+                    span_end
+                })
+            }
+            let has_dynamic_import: bool = root.field("has_dynamic_import")?.as_bool()?
+            .Ok(bjs.ImportScanResult {
+                entries
+                has_dynamic_import
+            })
+        }
+    } catch {
+        std.json.Bad { .. } => .Err(bjs.JsDiagnostic.new(.HostError, "malformed import scan JSON from boxc_native"))
+    }
+    match move parsed {
+        .Ok(result) => result
+        .Err(diag) => fail diag
+    }
+}
+
+priv fn parse_sourcemap_lookup_envelope(json: str) -> Option<bjs.OriginalPosition> fails { bjs.JsDiagnostic } {
+    let parsed: Result<Option<bjs.OriginalPosition>, bjs.JsDiagnostic> = try {
+        let root: std.json.Cursor = std.json.Cursor.new(json)
+        let ok: bool = root.field("ok")?.as_bool()?
+        if !ok {
+            let err: std.json.Cursor = root.field("error")?
+            .Err(parse_error_object(err)?)
+        } else {
+            match root.opt_field("position")? {
+                .None => .Ok(.None)
+                .Some(pos) => match pos.kind()? {
+                    .Null => .Ok(.None)
+                    _ => {
+                        let source: str = pos.field("source")?.as_str()?
+                        let line: u32 = pos.field("line")?.as_u64()?.to_u32()
+                        let column: u32 = pos.field("column")?.as_u64()?.to_u32()
+                        let name: Option<str> = opt_str_field(pos, "name")?
+                        .Ok(.Some(bjs.OriginalPosition {
+                            source
+                            line
+                            column
+                            name
+                        }))
+                    }
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => .Err(bjs.JsDiagnostic.new(.HostError, "malformed sourcemap lookup JSON from boxc_native"))
+    }
+    match move parsed {
+        .Ok(pos) => pos
+        .Err(diag) => fail diag
+    }
+}
+
+priv fn encode_ast_query_request(
+    source: str,
+    lang: bjs.SourceLang,
+    options: bjs.AstQueryOptions,
+) -> std.bytes.Bytes {
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(source.len() + 192)
+    req.push_str("{\"source\":")
+    push_json_str(mut req, source)
+    req.push_str(",\"lang\":")
+    req.push_u64(lang_tag(lang).to_u64())
+    req.push_str(",\"include_jsx_tree\":")
+    push_json_bool(mut req, options.include_jsx_tree)
+    req.push_str(",\"include_meta\":")
+    push_json_bool(mut req, options.include_meta)
+    req.push_str(",\"include_occupied_bindings\":")
+    push_json_bool(mut req, options.include_occupied_bindings)
+    req.push_str(",\"filename\":")
+    push_json_opt_str(mut req, options.filename)
+    req.push_str("}")
+    req
+}
+
+priv fn encode_import_scan_request(
+    source: str,
+    lang: bjs.SourceLang,
+    options: bjs.ImportScanOptions,
+) -> std.bytes.Bytes {
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(source.len() + 128)
+    req.push_str("{\"source\":")
+    push_json_str(mut req, source)
+    req.push_str(",\"lang\":")
+    req.push_u64(lang_tag(lang).to_u64())
+    req.push_str(",\"allow_dynamic_import\":")
+    push_json_bool(mut req, options.allow_dynamic_import)
+    req.push_str(",\"freeze_specifier\":")
+    push_json_opt_str(mut req, options.freeze_specifier)
+    req.push_str("}")
+    req
+}
+
+priv fn encode_strip_spans_request(
+    source: str,
+    lang: bjs.SourceLang,
+    options: bjs.StripSpanOptions,
+) -> std.bytes.Bytes {
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(source.len() + 128)
+    req.push_str("{\"source\":")
+    push_json_str(mut req, source)
+    req.push_str(",\"lang\":")
+    req.push_u64(lang_tag(lang).to_u64())
+    req.push_str(",\"wrap_async_iife\":")
+    push_json_bool(mut req, options.wrap_async_iife)
+    req.push_str(",\"filename\":")
+    push_json_opt_str(mut req, options.filename)
+    req.push_str("}")
+    req
+}
+
+priv fn encode_sourcemap_lookup_request(
+    map_json: str,
+    gen_line: u32,
+    gen_col: u32,
+) -> std.bytes.Bytes {
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(map_json.len() + 64)
+    req.push_str("{\"map_json\":")
+    push_json_str(mut req, map_json)
+    req.push_str(",\"gen_line\":")
+    req.push_u64(gen_line.to_u64())
+    req.push_str(",\"gen_col\":")
+    req.push_u64(gen_col.to_u64())
+    req.push_str("}")
+    req
+}
+
+/// OXC 0.153.0 implementation of bjs.TsAnalyzer backed by boxc_native cdylib.
+pub layer TsAnalyzer.Oxc: bjs.TsAnalyzer needs { BoxcFfi } {
+    fn parse_ast_json(source: str, lang: bjs.SourceLang, options: bjs.AstQueryOptions) -> str fails { bjs.JsDiagnostic } {
+        let req: std.bytes.Bytes = encode_ast_query_request(source, lang, options)
+        match BoxcFfi.parse_ast_json(req) {
+            .None => fail bjs.JsDiagnostic.new(.HostError, "boxc_native returned null AST JSON buffer")
+            .Some(buf) => {
+                let json: str = read_and_free_buf(buf)?
+                parse_text_envelope(json)?
+            }
+        }
+    }
+
+    fn scan_imports_full(source: str, lang: bjs.SourceLang, options: bjs.ImportScanOptions) -> bjs.ImportScanResult fails { bjs.JsDiagnostic } {
+        let req: std.bytes.Bytes = encode_import_scan_request(source, lang, options)
+        match BoxcFfi.scan_imports_full(req) {
+            .None => fail bjs.JsDiagnostic.new(.HostError, "boxc_native returned null import scan buffer")
+            .Some(buf) => {
+                let json: str = read_and_free_buf(buf)?
+                parse_import_scan_envelope(json)?
+            }
+        }
+    }
+
+    fn strip_types_preserve_spans(source: str, lang: bjs.SourceLang, options: bjs.StripSpanOptions) -> str fails { bjs.JsDiagnostic } {
+        let req: std.bytes.Bytes = encode_strip_spans_request(source, lang, options)
+        match BoxcFfi.strip_types_preserve_spans(req) {
+            .None => fail bjs.JsDiagnostic.new(.HostError, "boxc_native returned null strip_spans buffer")
+            .Some(buf) => {
+                let json: str = read_and_free_buf(buf)?
+                parse_text_envelope(json)?
+            }
+        }
+    }
+
+    fn lookup_sourcemap(map_json: str, gen_line: u32, gen_col: u32) -> Option<bjs.OriginalPosition> fails { bjs.JsDiagnostic } {
+        let req: std.bytes.Bytes = encode_sourcemap_lookup_request(map_json, gen_line, gen_col)
+        match BoxcFfi.sourcemap_lookup(req) {
+            .None => fail bjs.JsDiagnostic.new(.HostError, "boxc_native returned null sourcemap lookup buffer")
+            .Some(buf) => {
+                let json: str = read_and_free_buf(buf)?
+                parse_sourcemap_lookup_envelope(json)?
+            }
+        }
+    }
+}
+
+/// Convenience bundle wiring BoxcFfi, TsCompiler.Oxc, and TsAnalyzer.Oxc together.
+pub bundle Oxc = { BoxcFfi, TsCompiler.Oxc, TsAnalyzer.Oxc }

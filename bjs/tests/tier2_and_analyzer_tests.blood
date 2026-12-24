@@ -1,0 +1,151 @@
+namespace bjs.tests
+
+test "SourceLang Jsx and Tsx and CompileOptions defaults remain backward-compatible" {
+    let js_mod = bjs.ModuleSource.jsx("export const A = () => <div />")
+    assert js_mod.lang == .Jsx
+    let ts_mod = bjs.ModuleSource.tsx("export const B = (): JSX.Element => <span />")
+    assert ts_mod.lang == .Tsx
+
+    let default_options = bjs.CompileOptions {}
+    assert !default_options.source_map
+    assert !default_options.instrument_stack_checks
+    assert default_options.freeze_specifier is .None
+    assert default_options.jsx.runtime == .Preserve
+    assert default_options.jsx.pragma is .None
+    assert default_options.jsx.pragma_frag is .None
+    assert default_options.jsx.import_source is .None
+    assert !default_options.jsx.development
+    assert default_options.filename is .None
+    assert !default_options.emit_v3_sourcemap
+    assert !default_options.allow_dynamic_import
+    assert !default_options.minify
+    assert !default_options.ascii_only
+
+    let out = bjs.CompiledOutput.new("export const x = 1")
+    assert out.code == "export const x = 1"
+    assert out.source_map_json is .None
+}
+
+test "TsAnalyzer.Mock covers AST JSON, import scan, span strip, and V3 sourcemap lookup" {
+    provide { bjs.TsAnalyzer.Mock } {
+        let ast_json = bjs.TsAnalyzer.parse_ast_json(
+            "export const Button = () => <button />",
+            .Tsx,
+            bjs.AstQueryOptions {},
+        )?
+        assert ast_json.contains("\"components\"")
+
+        let scan_ok = bjs.TsAnalyzer.scan_imports_full(
+            "const m = import('./lazy')",
+            .TypeScript,
+            bjs.ImportScanOptions { allow_dynamic_import: true },
+        )?
+        assert scan_ok.has_dynamic_import
+
+        let scan_err = try {
+            let _ = bjs.TsAnalyzer.scan_imports_full(
+                "const m = import('./lazy')",
+                .TypeScript,
+                bjs.ImportScanOptions {},
+            )?
+            bjs.JsDiagnosticKind.Syntax
+        } catch {
+            bjs.JsDiagnostic { kind, .. } => kind
+        }
+        assert scan_err == .Semantic
+
+        let stripped = bjs.TsAnalyzer.strip_types_preserve_spans(
+            "const x = 1",
+            .TypeScript,
+            bjs.StripSpanOptions { wrap_async_iife: true },
+        )?
+        assert stripped.starts_with("(async () => {")
+        assert stripped.contains("const x = 1")
+
+        let pos = bjs.TsAnalyzer.lookup_sourcemap(
+            "{\"version\":3,\"sources\":[\"a.ts\"],\"names\":[],\"mappings\":\"\"}",
+            2,
+            5,
+        )?
+        assert pos is .Some(found) && found.line == 2 && found.column == 5
+    }
+}
+
+test "JsAppHost.Mock AppVmHandle linear lifecycle, classes, values, binary, and bytecode" {
+    provide { bjs.JsAppHost.Mock } {
+        let bad_mem = try {
+            let vm = bjs.JsAppHost.create_app(bjs.AppVmConfig { memory_limit: 0 })?
+            bjs.JsAppHost.destroy_app(move vm)
+            bjs.JsDiagnosticKind.Syntax
+        } catch {
+            bjs.JsDiagnostic { kind, .. } => kind
+        }
+        assert bad_mem == .MemoryLimit
+
+        let vm = bjs.JsAppHost.create_app(bjs.AppVmConfig {})?
+        defer bjs.JsAppHost.destroy_app(move vm)
+
+        assert vm.id() == 1
+        assert !bjs.JsAppHost.is_oom(vm)
+        assert !bjs.JsAppHost.is_finalizing(vm)
+        bjs.JsAppHost.set_call_budget_ms(vm, 1_000)
+        bjs.JsAppHost.run_gc(vm)
+
+        let drain_idle = bjs.JsAppHost.drain_microtasks(vm, 8) { _req =>
+            .Value(bjs.JsValId.new(0))
+        }?
+        assert drain_idle is .Idle
+
+        let drain_budget = bjs.JsAppHost.drain_microtasks(vm, 0) { _req =>
+            .Value(bjs.JsValId.new(0))
+        }?
+        assert drain_budget is .BudgetHit
+        assert bjs.JsAppHost.drain_rejections(vm).len() == 0
+
+        let cls = bjs.JsAppHost.register_class(vm, bjs.NativeClassDesc {
+            name: "Widget"
+            callable: true
+            constructible: true
+            members: [bjs.NativeMemberDesc { name: "focus", kind: .Method, member_id: 1, arity: 0 }]
+        })?
+        let host_id = bjs.HostObjectId.new(42)
+        let obj_a = bjs.JsAppHost.wrap_or_get_native_object(vm, cls, host_id)?
+        let obj_b = bjs.JsAppHost.wrap_or_get_native_object(vm, cls, host_id)?
+        assert bjs.JsAppHost.same_value(vm, obj_a, obj_b)
+        assert bjs.JsAppHost.get_native_host_id(vm, obj_a, cls) is .Some(got) && got == host_id
+
+        let child = bjs.JsAppHost.new_bool(vm, true)
+        assert bjs.JsAppHost.val_tag(vm, child) == .Bool
+        assert bjs.JsAppHost.as_bool(vm, child) is .Some(flag) && flag
+        bjs.JsAppHost.set_gc_refs(vm, host_id, [child])?
+        assert bjs.JsAppHost.drain_finalized(vm).len() == 0
+
+        let u8_val = bjs.JsAppHost.new_uint8_array_from_slice(vm, b"hi")?
+        assert bjs.JsAppHost.val_tag(vm, u8_val) == .TypedArray
+        assert bjs.JsAppHost.byte_length(vm, u8_val) is .Some(n) && n == 0
+        let dst: [u8; 4] = [0, 0, 0, 0]
+        let copied = bjs.JsAppHost.copy_bytes_from_val(vm, u8_val, mut dst)?
+        assert copied == 0
+
+        let packed_reply = bjs.JsAppHost.submit_packed_ops(vm, b"op") { req =>
+            assert req.kind == .PackedOp
+            .Bytes(req.payload.clone())
+        }?
+        assert packed_reply.len() == 2
+
+        assert bjs.JsAppHost.bytecode_version() == "mock-bytecode-v1"
+        let bc = bjs.JsAppHost.compile_bytecode("1 + 1", "app.js", .Source)?
+        assert bc.len() == 6 && bc[0] == 1
+        let eval_res = bjs.JsAppHost.eval_bytecode(vm, bc) { _req =>
+            .Value(bjs.JsValId.new(4))
+        }?
+        assert bjs.JsAppHost.val_tag(vm, eval_res) == .Int32
+
+        let chunk_res = bjs.JsAppHost.load_chunk(vm, "app:main", bc, .Bytecode) { _req =>
+            .Value(bjs.JsValId.new(6))
+        }?
+        assert bjs.JsAppHost.val_tag(vm, chunk_res) == .String
+        bjs.JsAppHost.invalidate_module_cache(vm, "app:main")
+        bjs.JsAppHost.stop_app(vm)
+    }
+}

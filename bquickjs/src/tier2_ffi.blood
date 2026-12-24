@@ -1,0 +1,199 @@
+namespace bquickjs
+
+/// Coarse C-ABI bridge to the Tier 2 async QuickJS-NG v0.18.0 application host.
+/// Zero raw pointers and zero C-to-Blood callbacks cross this boundary.
+pub extern service QuickJsTier2Abi {
+    fn create(
+        memory_limit: u64,
+        stack_limit: u64,
+        call_budget_ms: u64,
+        flags: u32,
+        mut err_buf: [u8],
+        mut out_err_len: u64,
+        mut out_err_kind: i32
+    ) -> u64 = "bqs_app_create"
+
+    fn destroy(handle: u64) -> () = "bqs_app_destroy"
+    fn stop(handle: u64) -> () = "bqs_app_stop"
+    fn is_oom(handle: u64) -> i32 = "bqs_app_is_oom"
+    fn is_finalizing(handle: u64) -> i32 = "bqs_app_is_finalizing"
+    fn set_call_budget_ms(handle: u64, budget_ms: u64) -> () = "bqs_app_set_call_budget_ms"
+    fn run_gc(handle: u64) -> () = "bqs_app_run_gc"
+
+    fn drain_microtasks_begin(handle: u64, max_jobs: u32) -> i32 = "bqs_app_drain_microtasks_begin"
+    fn drain_rejections_begin(handle: u64) -> u64 = "bqs_app_drain_rejections_begin"
+
+    fn register_class(
+        handle: u64,
+        desc_bytes: [u8],
+        mut out_class_id: u32
+    ) -> i32 = "bqs_app_register_class"
+
+    fn new_native_object(
+        handle: u64,
+        class_id: u32,
+        host_id: u64,
+        mut out_val_id: u64
+    ) -> i32 = "bqs_app_new_native_object"
+
+    fn wrap_or_get_native_object(
+        handle: u64,
+        class_id: u32,
+        host_id: u64,
+        mut out_val_id: u64
+    ) -> i32 = "bqs_app_wrap_or_get_native_object"
+
+    fn get_native_host_id(
+        handle: u64,
+        val_id: u64,
+        class_id: u32,
+        mut out_host_id: u64
+    ) -> i32 = "bqs_app_get_native_host_id"
+
+    fn set_gc_refs(
+        handle: u64,
+        host_id: u64,
+        children_le: [u8]
+    ) -> i32 = "bqs_app_set_gc_refs"
+
+    fn drain_finalized_begin(handle: u64) -> u64 = "bqs_app_drain_finalized_begin"
+
+    fn dup_val(handle: u64, val_id: u64, mut out_val_id: u64) -> i32 = "bqs_app_dup_val"
+    fn free_val(handle: u64, val_id: u64) -> () = "bqs_app_free_val"
+    fn val_tag(handle: u64, val_id: u64) -> i32 = "bqs_app_val_tag"
+    fn same_value(handle: u64, a_id: u64, b_id: u64) -> i32 = "bqs_app_same_value"
+
+    fn new_i32(handle: u64, value: i32) -> u64 = "bqs_app_new_i32"
+    fn new_f64(handle: u64, value: f64) -> u64 = "bqs_app_new_f64"
+    fn new_str(handle: u64, utf8: [u8], mut out_val_id: u64) -> i32 = "bqs_app_new_str"
+
+    fn as_bool(handle: u64, val_id: u64, mut out_val: i32) -> i32 = "bqs_app_as_bool"
+    fn as_i32(handle: u64, val_id: u64, mut out_val: i32) -> i32 = "bqs_app_as_i32"
+    fn as_f64(handle: u64, val_id: u64, mut out_val: f64) -> i32 = "bqs_app_as_f64"
+    fn as_str_begin(
+        handle: u64,
+        val_id: u64,
+        mut out_is_str: i32,
+        mut out_len: u64
+    ) -> i32 = "bqs_app_as_str_begin"
+
+    fn get_prop(
+        handle: u64,
+        obj_id: u64,
+        key: [u8],
+        mut out_val_id: u64
+    ) -> i32 = "bqs_app_get_prop"
+
+    fn set_prop(
+        handle: u64,
+        obj_id: u64,
+        key: [u8],
+        val_id: u64
+    ) -> i32 = "bqs_app_set_prop"
+
+    fn eval_script_begin(
+        handle: u64,
+        filename: [u8],
+        source: [u8]
+    ) -> i32 = "bqs_app_eval_script_begin"
+
+    fn eval_module_begin(
+        handle: u64,
+        specifier: [u8],
+        source: [u8]
+    ) -> i32 = "bqs_app_eval_module_begin"
+
+    fn call_fn_begin(
+        handle: u64,
+        callee_id: u64,
+        receiver_id: u64,
+        args_le: [u8]
+    ) -> i32 = "bqs_app_call_fn_begin"
+
+    fn byte_length(handle: u64, val_id: u64, mut out_len: u64) -> i32 = "bqs_app_byte_length"
+
+    fn copy_bytes(
+        handle: u64,
+        val_id: u64,
+        mut dst: [u8],
+        mut out_copied: u64
+    ) -> i32 = "bqs_app_copy_bytes"
+
+    fn new_uint8_array(
+        handle: u64,
+        data: [u8],
+        mut out_val_id: u64
+    ) -> i32 = "bqs_app_new_uint8_array"
+
+    fn new_array_buffer(
+        handle: u64,
+        data: [u8],
+        mut out_val_id: u64
+    ) -> i32 = "bqs_app_new_array_buffer"
+
+    fn submit_packed_ops_begin(handle: u64, ops: [u8]) -> i32 = "bqs_app_submit_packed_ops_begin"
+
+    fn bytecode_version(mut dst: [u8]) -> u64 = "bqs_app_bytecode_version"
+
+    fn compile_bytecode(
+        source: [u8],
+        filename: [u8],
+        strip: i32,
+        mut out_buf: [u8],
+        mut out_len: u64,
+        mut err_buf: [u8],
+        mut out_err_len: u64,
+        mut out_err_kind: i32
+    ) -> i32 = "bqs_app_compile_bytecode"
+
+    fn eval_bytecode_begin(handle: u64, bytes: [u8]) -> i32 = "bqs_app_eval_bytecode_begin"
+
+    fn load_chunk_begin(
+        handle: u64,
+        specifier: [u8],
+        payload: [u8],
+        kind: i32
+    ) -> i32 = "bqs_app_load_chunk_begin"
+
+    fn invalidate_module_cache(handle: u64, specifier: [u8]) -> () = "bqs_app_invalidate_module_cache"
+
+    fn resume(
+        handle: u64,
+        reply_kind: i32,
+        val_or_host_id: u64,
+        diag_kind: i32,
+        payload: [u8]
+    ) -> i32 = "bqs_app_resume"
+
+    fn result_val(handle: u64) -> u64 = "bqs_app_result_val"
+    fn out_len(handle: u64) -> u64 = "bqs_app_out_len"
+    fn out_copy(handle: u64, mut dst: [u8]) -> u64 = "bqs_app_out_copy"
+
+    fn req_meta(
+        handle: u64,
+        mut out_kind: i32,
+        mut out_class_id: u32,
+        mut out_host_id: u64,
+        mut out_member_id: u32,
+        mut out_receiver: u64,
+        mut out_argc: u32,
+        mut out_name_len: u64,
+        mut out_payload_len: u64
+    ) -> i32 = "bqs_app_req_meta"
+
+    fn req_arg(handle: u64, idx: u32) -> u64 = "bqs_app_req_arg"
+    fn req_copy_name(handle: u64, mut dst: [u8]) -> u64 = "bqs_app_req_copy_name"
+    fn req_copy_payload(handle: u64, mut dst: [u8]) -> u64 = "bqs_app_req_copy_payload"
+
+    fn diag_meta(
+        handle: u64,
+        mut out_kind: i32,
+        mut out_has_line: i32,
+        mut out_line: u32,
+        mut out_has_col: i32,
+        mut out_col: u32
+    ) -> i32 = "bqs_app_diag_meta"
+
+    fn diag_len(handle: u64, field: i32) -> u64 = "bqs_app_diag_len"
+    fn diag_copy(handle: u64, field: i32, mut dst: [u8]) -> u64 = "bqs_app_diag_copy"
+}

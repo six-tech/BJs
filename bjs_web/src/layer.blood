@@ -1,0 +1,842 @@
+namespace bjs_web
+
+priv const NON_WASM_MSG: str = "bjs_web.BrowserHost requires wasm32 target"
+
+priv fn non_wasm_error() -> bjs.JsDiagnostic {
+    bjs.JsDiagnostic.new(.CapDenied, NON_WASM_MSG)
+}
+
+priv fn zero_bytes(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(0)
+    }
+    out
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 24) & 0xFF).to_u8())
+}
+
+priv fn push_str_prefixed(mut out: Vec<u8>, text: str) {
+    let raw: [u8] = text
+    push_u32_le(mut out, raw.len().to_u32())
+    for b in raw {
+        out.push(b)
+    }
+}
+
+priv fn push_bytes_prefixed(mut out: Vec<u8>, data: [u8]) {
+    push_u32_le(mut out, data.len().to_u32())
+    for b in data {
+        out.push(b)
+    }
+}
+
+priv fn decode_u32_le(data: [u8], at: u64) -> u32 {
+    let b0: u32 = data[at].to_u32()
+    let b1: u32 = data[at + 1].to_u32()
+    let b2: u32 = data[at + 2].to_u32()
+    let b3: u32 = data[at + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn decode_u64_le(data: [u8], at: u64) -> u64 {
+    let lo: u64 = decode_u32_le(data, at).to_u64()
+    let hi: u64 = decode_u32_le(data, at + 4).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn decode_val_tag(code: u32) -> bjs.JsValTag {
+    match code {
+        0 => .Undefined
+        1 => .Null
+        2 => .Bool
+        3 => .Int32
+        4 => .Float64
+        5 => .String
+        6 => .Symbol
+        7 => .BigInt
+        8 => .Object
+        9 => .Function
+        10 => .ArrayBuffer
+        11 => .TypedArray
+        12 => .NativeObject
+        _ => .Other
+    }
+}
+
+priv fn read_string_handle(handle: u32) -> Option<str> needs { WebJsAbi } fails { bjs.JsDiagnostic } {
+    if std.os.target() is std.os.Os.Wasm {
+        if handle < HANDLE_FIRST_DYNAMIC || handle == HANDLE_EXCEPTION {
+            return .None
+        }
+        let short: [u8; 64] = [0; 64]
+        let first = WebJsAbi.read_bytes(OP_READ_UTF8, handle, mut short, 0.0)
+        if first.is_nan() {
+            return .None
+        }
+        if first == HANDLE_EXCEPTION.to_f64() {
+            fail bjs.JsDiagnostic.new(.RuntimeThrow, "browser string read threw")
+        }
+        if first >= 0.0 {
+            let n = validate_host_len(first, 64) catch {
+                _ => fail bjs.JsDiagnostic.new(.HostError, "browser host returned invalid string length")
+            }
+            let text = std.text.from_utf8_slice(short[0..n]) catch {
+                _ => fail bjs.JsDiagnostic.new(.HostError, "browser host returned invalid UTF-8")
+            }
+            return .Some(text)
+        }
+        let units = validate_host_len(0.0 - first, 67_108_864) catch {
+            _ => fail bjs.JsDiagnostic.new(.HostError, "browser host returned invalid UTF-16 length")
+        }
+        let buf: Vec<u8> = zero_bytes(units)
+        loop (attempt: u32 = 0) {
+            let written = WebJsAbi.read_bytes(OP_READ_UTF8, handle, mut buf.items.slice_mut(0, buf.len()), 0.0)
+            if written.is_nan() {
+                return .None
+            }
+            if written == HANDLE_EXCEPTION.to_f64() {
+                fail bjs.JsDiagnostic.new(.RuntimeThrow, "browser string read threw")
+            }
+            if written >= 0.0 {
+                let n = validate_host_len(written, buf.len()) catch {
+                    _ => fail bjs.JsDiagnostic.new(.HostError, "browser host returned invalid string length")
+                }
+                let text = std.text.from_utf8_slice(buf.view_of()[0..n]) catch {
+                    _ => fail bjs.JsDiagnostic.new(.HostError, "browser host returned invalid UTF-8")
+                }
+                return .Some(text)
+            }
+            if attempt >= 1 {
+                fail bjs.JsDiagnostic.new(.HostError, "browser string exceeded max UTF-8 growth")
+            }
+            let max_bytes: u64 = units * 3
+            if buf.len() >= max_bytes {
+                fail bjs.JsDiagnostic.new(.HostError, "browser string exceeded UTF-8 buffer")
+            }
+            buf = zero_bytes(max_bytes)
+            continue(attempt + 1)
+        }
+    } else {
+        fail non_wasm_error()
+    }
+}
+
+priv fn take_browser_error(fallback: str) -> bjs.JsDiagnostic needs { WebJsAbi } {
+    if std.os.target() is std.os.Os.Wasm {
+        let raw = WebJsAbi.value_op(OP_TAKE_ERROR_MSG, 0, 0, 0, 0.0)
+        if !raw.is_finite() || raw < 0.0 || raw == HANDLE_EXCEPTION.to_f64() {
+            return bjs.JsDiagnostic.new(.RuntimeThrow, fallback)
+        }
+        let msg_handle: u32 = raw.to_u32()
+        let msg = (try read_string_handle(msg_handle)).ok() ?? .None
+        if msg_handle >= HANDLE_FIRST_DYNAMIC && msg_handle != HANDLE_EXCEPTION {
+            let _ = WebJsAbi.value_op(OP_RELEASE, msg_handle, 0, 0, 0.0)
+        }
+        match msg {
+            .Some(text) => bjs.JsDiagnostic.new(.RuntimeThrow, text)
+            .None => bjs.JsDiagnostic.new(.RuntimeThrow, fallback)
+        }
+    } else {
+        non_wasm_error()
+    }
+}
+
+priv fn checked_handle(raw: f64, fallback: str) -> bjs.JsValId needs { WebJsAbi } fails { bjs.JsDiagnostic } {
+    if !raw.is_finite() || raw < 0.0 || raw == HANDLE_EXCEPTION.to_f64() {
+        fail take_browser_error(fallback)
+    }
+    to_js_val_id(raw.to_u32())
+}
+
+priv fn read_dynamic_buffer(op: u32, a: u32, num: f64) -> Vec<u8> needs { WebJsAbi } {
+    if std.os.target() is std.os.Os.Wasm {
+        let buf: Vec<u8> = zero_bytes(256)
+        loop (attempt: u32 = 0) {
+            let res = WebJsAbi.read_bytes(op, a, mut buf.items.slice_mut(0, buf.len()), num)
+            if !res.is_finite() || res == HANDLE_EXCEPTION.to_f64() {
+                return []
+            }
+            if res >= 0.0 {
+                let .Ok(n) = try validate_host_len(res, buf.len()) else { return [] }
+                buf.truncate(n)
+                return buf
+            }
+            if attempt >= 1 {
+                return []
+            }
+            let .Ok(needed) = try validate_host_len(0.0 - res, 67_108_864) else { return [] }
+            buf = zero_bytes(needed)
+            continue(attempt + 1)
+        }
+    } else {
+        []
+    }
+}
+
+priv fn encode_class_desc(desc: bjs.NativeClassDesc) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64)
+    push_str_prefixed(mut out, desc.name)
+    let flags: u32 = (if desc.callable { 1 } else { 0 })
+        | (if desc.constructible { 2 } else { 0 })
+        | (if desc.install_global { 4 } else { 0 })
+    push_u32_le(mut out, flags)
+    push_u32_le(mut out, desc.members.len().to_u32())
+    for member in desc.members {
+        push_str_prefixed(mut out, member.name)
+        let kind_tag: u32 = match member.kind {
+            .Method => 0
+            .Getter => 1
+            .Setter => 2
+            .GetterSetter => 3
+            .StaticMethod => 4
+        }
+        push_u32_le(mut out, kind_tag)
+        push_u32_le(mut out, member.member_id)
+        push_u32_le(mut out, member.arity)
+    }
+    out
+}
+
+/// Browser-native JsAppHost layer backed by `@target(os: "wasm")` host imports.
+/// On non-Wasm hosts, LLVM prunes all Wasm imports and returns CapDenied diagnostics.
+pub layer JsAppHost.Browser: bjs.JsAppHost needs { WebJsAbi } {
+    fn create_app(config: bjs.AppVmConfig) -> bjs.AppVmHandle fails { bjs.JsDiagnostic } {
+        if std.os.target() is std.os.Os.Wasm {
+            let flags: u32 = (if config.harden { 1 } else { 0 })
+                | (if config.enable_promises { 2 } else { 0 })
+                | (if config.enable_weakref { 4 } else { 0 })
+            let raw = WebJsAbi.value_op(OP_VM_CREATE, flags, 0, 0, config.call_budget_ms.to_f64())
+            if !raw.is_finite() || raw <= 0.0 || raw == HANDLE_EXCEPTION.to_f64() {
+                fail take_browser_error("failed to create browser JS host")
+            }
+            bjs.AppVmHandle.new(raw.to_u64())
+        } else {
+            let _harden = config.harden
+            fail non_wasm_error()
+        }
+    }
+
+    fn destroy_app(move vm: bjs.AppVmHandle) -> () {
+        let vm_id: u64 = vm.into_id()
+        if std.os.target() is std.os.Os.Wasm {
+            let _ = WebJsAbi.value_op(OP_VM_DESTROY, vm_id.to_u32(), 0, 0, 0.0)
+        } else {
+            let _ = vm_id
+        }
+    }
+
+    fn stop_app(vm: bjs.AppVmHandle) -> () {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let _ = WebJsAbi.value_op(OP_VM_STOP, vm_id.to_u32(), 0, 0, 0.0)
+        } else {
+            let _ = vm_id
+        }
+    }
+
+    fn is_oom(vm: bjs.AppVmHandle) -> bool {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            WebJsAbi.value_op(OP_VM_IS_OOM, vm_id.to_u32(), 0, 0, 0.0) != 0.0
+        } else {
+            let _ = vm_id
+            false
+        }
+    }
+
+    fn is_finalizing(vm: bjs.AppVmHandle) -> bool {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            WebJsAbi.value_op(OP_VM_IS_FINALIZING, vm_id.to_u32(), 0, 0, 0.0) != 0.0
+        } else {
+            let _ = vm_id
+            false
+        }
+    }
+
+    fn set_call_budget_ms(vm: bjs.AppVmHandle, budget_ms: u64) -> () {
+        let _id: u64 = vm.id()
+        let _budget: u64 = budget_ms
+    }
+
+    fn run_gc(vm: bjs.AppVmHandle) -> () {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let _ = WebJsAbi.value_op(OP_VM_RUN_GC, vm_id.to_u32(), 0, 0, 0.0)
+        } else {
+            let _ = vm_id
+        }
+    }
+
+    fn drain_microtasks(vm: bjs.AppVmHandle, max_jobs: u32, _dispatch: bjs.HostCallRequest -> bjs.HostCallResult) -> bjs.DrainStatus fails { bjs.JsDiagnostic } {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let status = WebJsAbi.value_op(OP_VM_DRAIN_MICROTASKS, vm_id.to_u32(), max_jobs, 0, 0.0)
+            if !status.is_finite() || status == HANDLE_EXCEPTION.to_f64() {
+                return .UncaughtException(take_browser_error("browser microtask failed"))
+            }
+            match status.to_u32() {
+                0 => .Idle
+                1 => .BudgetHit
+                _ => .UncaughtException(take_browser_error("browser microtask failed"))
+            }
+        } else {
+            let _ = vm_id
+            let _ = max_jobs
+            fail non_wasm_error()
+        }
+    }
+
+    fn drain_rejections(vm: bjs.AppVmHandle) -> Vec<bjs.UnhandledRejection> {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let raw = read_dynamic_buffer(OP_VM_DRAIN_REJECTIONS, vm_id.to_u32(), 0.0)
+            if raw.len() < 4 {
+                return []
+            }
+            let count: u64 = decode_u32_le(raw.view_of(), 0).to_u64()
+            let out: Vec<bjs.UnhandledRejection> = []
+            let at: u64 = 4
+            for _ in 0..count {
+                if raw.len() < at || raw.len() - at < 8 {
+                    break
+                }
+                let msg_len: u64 = decode_u32_le(raw.view_of(), at).to_u64()
+                at += 4
+                if raw.len() - at < msg_len {
+                    break
+                }
+                let message = std.text.from_utf8_lossy(raw.view_of()[at..(at + msg_len)])
+                at += msg_len
+                if raw.len() - at < 4 {
+                    break
+                }
+                let stack_len: u64 = decode_u32_le(raw.view_of(), at).to_u64()
+                at += 4
+                if raw.len() - at < stack_len {
+                    break
+                }
+                let stack: Option<str> = if stack_len == 0 {
+                    .None
+                } else {
+                    .Some(std.text.from_utf8_lossy(raw.view_of()[at..(at + stack_len)]))
+                }
+                at += stack_len
+                out.push(bjs.UnhandledRejection { message, stack })
+            }
+            out
+        } else {
+            let _ = vm_id
+            []
+        }
+    }
+
+    fn register_class(vm: bjs.AppVmHandle, desc: bjs.NativeClassDesc) -> bjs.ClassId fails { bjs.JsDiagnostic } {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let payload = encode_class_desc(desc)
+            let raw = WebJsAbi.write_bytes(OP_REGISTER_CLASS, vm_id.to_u32(), payload.view_of(), 0.0)
+            if !raw.is_finite() || raw <= 0.0 || raw == HANDLE_EXCEPTION.to_f64() {
+                fail take_browser_error("failed to register native browser class")
+            }
+            bjs.ClassId.new(raw.to_u32())
+        } else {
+            let _ = vm_id
+            let _ = desc.name
+            fail non_wasm_error()
+        }
+    }
+
+    fn new_native_object(vm: bjs.AppVmHandle, class_id: bjs.ClassId, host_id: bjs.HostObjectId) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let _vm: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let lo: u32 = (host_id.raw & 0xFFFF_FFFF).to_u32()
+            let hi: u32 = (host_id.raw >> 32).to_u32()
+            let raw = WebJsAbi.value_op(OP_WRAP_NATIVE, class_id.raw, lo, hi, 0.0)
+            checked_handle(raw, "failed to create native browser object")?
+        } else {
+            let _ = class_id.raw
+            let _ = host_id.raw
+            fail non_wasm_error()
+        }
+    }
+
+    fn wrap_or_get_native_object(vm: bjs.AppVmHandle, class_id: bjs.ClassId, host_id: bjs.HostObjectId) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let _vm: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let lo: u32 = (host_id.raw & 0xFFFF_FFFF).to_u32()
+            let hi: u32 = (host_id.raw >> 32).to_u32()
+            let raw = WebJsAbi.value_op(OP_WRAP_NATIVE, class_id.raw, lo, hi, 1.0)
+            checked_handle(raw, "failed to wrap native browser object")?
+        } else {
+            let _ = class_id.raw
+            let _ = host_id.raw
+            fail non_wasm_error()
+        }
+    }
+
+    fn get_native_host_id(vm: bjs.AppVmHandle, val: bjs.JsValId, class_id: bjs.ClassId) -> Option<bjs.HostObjectId> {
+        let _vm: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let handle: u32 = from_js_val_id(val)
+            if handle < HANDLE_FIRST_DYNAMIC || handle == HANDLE_EXCEPTION {
+                return .None
+            }
+            let raw = WebJsAbi.value_op(OP_GET_NATIVE_HOST_ID, handle, class_id.raw, 0, 0.0)
+            if !raw.is_finite() || raw <= 0.0 || raw == HANDLE_EXCEPTION.to_f64() {
+                .None
+            } else {
+                .Some(bjs.HostObjectId.new(raw.to_u64()))
+            }
+        } else {
+            let _ = val.raw
+            let _ = class_id.raw
+            .None
+        }
+    }
+
+    fn set_gc_refs(vm: bjs.AppVmHandle, host_id: bjs.HostObjectId, children: [bjs.JsValId]) -> () fails { bjs.JsDiagnostic } {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let packed: Vec<u8> = Vec.with_capacity(children.len() * 4)
+            for child in children {
+                push_u32_le(mut packed, from_js_val_id(child))
+            }
+            let raw = WebJsAbi.write_bytes(OP_SET_GC_REFS, vm_id.to_u32(), packed.view_of(), host_id.raw.to_f64())
+            if raw == HANDLE_EXCEPTION.to_f64() {
+                fail take_browser_error("failed to set browser GC refs")
+            }
+        } else {
+            let _ = vm_id
+            let _ = host_id.raw
+            let _ = children.len()
+            fail non_wasm_error()
+        }
+    }
+
+    fn drain_finalized(vm: bjs.AppVmHandle) -> Vec<bjs.FinalizedObject> {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let raw = read_dynamic_buffer(OP_DRAIN_FINALIZED, vm_id.to_u32(), 0.0)
+            let count: u64 = raw.len() / 12
+            let out: Vec<bjs.FinalizedObject> = Vec.with_capacity(count)
+            for i in 0..count {
+                let off: u64 = i * 12
+                let class_id = bjs.ClassId.new(decode_u32_le(raw.view_of(), off))
+                let host_id = bjs.HostObjectId.new(decode_u64_le(raw.view_of(), off + 4))
+                out.push(bjs.FinalizedObject { class_id, host_id })
+            }
+            out
+        } else {
+            let _ = vm_id
+            []
+        }
+    }
+
+    fn dup_val(vm: bjs.AppVmHandle, val: bjs.JsValId) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let _vm: u64 = vm.id()
+        let handle: u32 = from_js_val_id(val)
+        if std.os.target() is std.os.Os.Wasm {
+            if is_immortal_handle(handle) {
+                return val
+            }
+            let raw = WebJsAbi.value_op(OP_RETAIN, handle, 0, 0, 0.0)
+            checked_handle(raw, "failed to retain browser value")?
+        } else {
+            let _ = handle
+            fail non_wasm_error()
+        }
+    }
+
+    fn free_val(vm: bjs.AppVmHandle, val: bjs.JsValId) -> () {
+        let _vm: u64 = vm.id()
+        let handle: u32 = from_js_val_id(val)
+        if is_immortal_handle(handle) || is_exception_handle(handle) {
+            return
+        }
+        if std.os.target() is std.os.Os.Wasm {
+            let _ = WebJsAbi.value_op(OP_RELEASE, handle, 0, 0, 0.0)
+        }
+    }
+
+    fn val_tag(vm: bjs.AppVmHandle, val: bjs.JsValId) -> bjs.JsValTag {
+        let _vm: u64 = vm.id()
+        let handle: u32 = from_js_val_id(val)
+        if handle == HANDLE_UNDEFINED {
+            return .Undefined
+        }
+        if handle == HANDLE_NULL {
+            return .Null
+        }
+        if handle == HANDLE_FALSE || handle == HANDLE_TRUE {
+            return .Bool
+        }
+        if std.os.target() is std.os.Os.Wasm {
+            let raw = WebJsAbi.value_op(OP_TYPE_TAG, handle, 0, 0, 0.0)
+            if !raw.is_finite() || raw < 0.0 || raw == HANDLE_EXCEPTION.to_f64() {
+                .Other
+            } else {
+                decode_val_tag(raw.to_u32())
+            }
+        } else {
+            .Other
+        }
+    }
+
+    fn same_value(vm: bjs.AppVmHandle, a: bjs.JsValId, b: bjs.JsValId) -> bool {
+        let _vm: u64 = vm.id()
+        let ha: u32 = from_js_val_id(a)
+        let hb: u32 = from_js_val_id(b)
+        if is_immortal_handle(ha) || is_immortal_handle(hb) {
+            return ha == hb
+        }
+        if std.os.target() is std.os.Os.Wasm {
+            WebJsAbi.value_op(OP_SAME_VALUE, ha, hb, 0, 0.0) != 0.0
+        } else {
+            false
+        }
+    }
+
+    fn new_undefined(vm: bjs.AppVmHandle) -> bjs.JsValId {
+        let _vm: u64 = vm.id()
+        to_js_val_id(HANDLE_UNDEFINED)
+    }
+
+    fn new_null(vm: bjs.AppVmHandle) -> bjs.JsValId {
+        let _vm: u64 = vm.id()
+        to_js_val_id(HANDLE_NULL)
+    }
+
+    fn new_bool(vm: bjs.AppVmHandle, value: bool) -> bjs.JsValId {
+        let _vm: u64 = vm.id()
+        if value { to_js_val_id(HANDLE_TRUE) } else { to_js_val_id(HANDLE_FALSE) }
+    }
+
+    fn new_i32(vm: bjs.AppVmHandle, value: i32) -> bjs.JsValId {
+        let _vm: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let raw = WebJsAbi.value_op(OP_NEW_NUMBER, 0, 0, 0, value.to_f64())
+            to_js_val_id(raw.to_u32())
+        } else {
+            let _ = value
+            to_js_val_id(HANDLE_UNDEFINED)
+        }
+    }
+
+    fn new_f64(vm: bjs.AppVmHandle, value: f64) -> bjs.JsValId {
+        let _vm: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let raw = WebJsAbi.value_op(OP_NEW_NUMBER, 0, 0, 0, value)
+            to_js_val_id(raw.to_u32())
+        } else {
+            let _ = value
+            to_js_val_id(HANDLE_UNDEFINED)
+        }
+    }
+
+    fn new_str(vm: bjs.AppVmHandle, value: str) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let _vm: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let raw = WebJsAbi.write_bytes(OP_NEW_STRING, 0, value, 0.0)
+            checked_handle(raw, "failed to create browser string")?
+        } else {
+            let _ = value.len()
+            fail non_wasm_error()
+        }
+    }
+
+    fn as_bool(vm: bjs.AppVmHandle, val: bjs.JsValId) -> Option<bool> {
+        let _vm: u64 = vm.id()
+        let handle: u32 = from_js_val_id(val)
+        if handle == HANDLE_FALSE {
+            .Some(false)
+        } else if handle == HANDLE_TRUE {
+            .Some(true)
+        } else {
+            .None
+        }
+    }
+
+    fn as_i32(vm: bjs.AppVmHandle, val: bjs.JsValId) -> Option<i32> {
+        let _vm: u64 = vm.id()
+        let handle: u32 = from_js_val_id(val)
+        if handle < HANDLE_FIRST_DYNAMIC || handle == HANDLE_EXCEPTION {
+            return .None
+        }
+        if std.os.target() is std.os.Os.Wasm {
+            let n = WebJsAbi.value_op(OP_AS_NUMBER, handle, 0, 0, 0.0)
+            if !n.is_finite() || n.fract() != 0.0 || n < -2_147_483_648.0 || n > 2_147_483_647.0 {
+                .None
+            } else {
+                .Some(n.to_i32())
+            }
+        } else {
+            .None
+        }
+    }
+
+    fn as_f64(vm: bjs.AppVmHandle, val: bjs.JsValId) -> Option<f64> {
+        let _vm: u64 = vm.id()
+        let handle: u32 = from_js_val_id(val)
+        if handle < HANDLE_FIRST_DYNAMIC || handle == HANDLE_EXCEPTION {
+            return .None
+        }
+        if std.os.target() is std.os.Os.Wasm {
+            let n = WebJsAbi.value_op(OP_AS_NUMBER, handle, 0, 0, 0.0)
+            if n.is_nan() {
+                let tag = WebJsAbi.value_op(OP_TYPE_TAG, handle, 0, 0, 0.0)
+                if tag == 4.0 { .Some(n) } else { .None }
+            } else if n == HANDLE_EXCEPTION.to_f64() {
+                let tag = WebJsAbi.value_op(OP_TYPE_TAG, handle, 0, 0, 0.0)
+                if tag == 4.0 { .Some(n) } else { .None }
+            } else {
+                .Some(n)
+            }
+        } else {
+            .None
+        }
+    }
+
+    fn as_str(vm: bjs.AppVmHandle, val: bjs.JsValId) -> Option<str> fails { bjs.JsDiagnostic } {
+        let _vm: u64 = vm.id()
+        read_string_handle(from_js_val_id(val))?
+    }
+
+    fn get_prop(vm: bjs.AppVmHandle, obj: bjs.JsValId, key: str) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let _vm: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let raw = WebJsAbi.write_bytes(OP_GET_PROP, from_js_val_id(obj), key, 0.0)
+            checked_handle(raw, "failed to get browser property")?
+        } else {
+            let _ = obj.raw
+            let _ = key.len()
+            fail non_wasm_error()
+        }
+    }
+
+    fn set_prop(vm: bjs.AppVmHandle, obj: bjs.JsValId, key: str, val: bjs.JsValId) -> () fails { bjs.JsDiagnostic } {
+        let _vm: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let raw = WebJsAbi.write_bytes(OP_SET_PROP, from_js_val_id(obj), key, from_js_val_id(val).to_f64())
+            if raw == HANDLE_EXCEPTION.to_f64() {
+                fail take_browser_error("failed to set browser property")
+            }
+        } else {
+            let _ = obj.raw
+            let _ = key.len()
+            let _ = val.raw
+            fail non_wasm_error()
+        }
+    }
+
+    fn eval_script(vm: bjs.AppVmHandle, filename: str, source: str, _dispatch: bjs.HostCallRequest -> bjs.HostCallResult) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let _ = filename.len()
+            let raw = WebJsAbi.write_bytes(OP_EVAL_SCRIPT, vm_id.to_u32(), source, 0.0)
+            checked_handle(raw, "browser script evaluation failed")?
+        } else {
+            let _ = vm_id
+            let _ = filename.len()
+            let _ = source.len()
+            fail non_wasm_error()
+        }
+    }
+
+    fn eval_module_app(vm: bjs.AppVmHandle, specifier: str, source: str, _dispatch: bjs.HostCallRequest -> bjs.HostCallResult) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let payload: Vec<u8> = Vec.with_capacity(specifier.len() + source.len() + 8)
+            push_str_prefixed(mut payload, specifier)
+            push_str_prefixed(mut payload, source)
+            let raw = WebJsAbi.write_bytes(OP_EVAL_MODULE, vm_id.to_u32(), payload.view_of(), 0.0)
+            checked_handle(raw, "browser module evaluation failed")?
+        } else {
+            let _ = vm_id
+            let _ = specifier.len()
+            let _ = source.len()
+            fail non_wasm_error()
+        }
+    }
+
+    fn call_fn(vm: bjs.AppVmHandle, callee: bjs.JsValId, receiver: bjs.JsValId, args: [bjs.JsValId], _dispatch: bjs.HostCallRequest -> bjs.HostCallResult) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let _vm: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let packed: Vec<u8> = Vec.with_capacity(args.len() * 4)
+            for arg in args {
+                push_u32_le(mut packed, from_js_val_id(arg))
+            }
+            let raw = WebJsAbi.write_bytes(
+                OP_CALL_FN,
+                from_js_val_id(callee),
+                packed.view_of(),
+                from_js_val_id(receiver).to_f64()
+            )
+            checked_handle(raw, "browser function call failed")?
+        } else {
+            let _ = callee.raw
+            let _ = receiver.raw
+            let _ = args.len()
+            fail non_wasm_error()
+        }
+    }
+
+    fn byte_length(vm: bjs.AppVmHandle, val: bjs.JsValId) -> Option<u64> {
+        let _vm: u64 = vm.id()
+        let handle: u32 = from_js_val_id(val)
+        if handle < HANDLE_FIRST_DYNAMIC || handle == HANDLE_EXCEPTION {
+            return .None
+        }
+        if std.os.target() is std.os.Os.Wasm {
+            let raw = WebJsAbi.value_op(OP_BYTE_LENGTH, handle, 0, 0, 0.0)
+            if !raw.is_finite() || raw < 0.0 || raw == HANDLE_EXCEPTION.to_f64() {
+                .None
+            } else {
+                .Some(raw.to_u64())
+            }
+        } else {
+            .None
+        }
+    }
+
+    fn copy_bytes_from_val(vm: bjs.AppVmHandle, val: bjs.JsValId, mut dst: [u8]) -> u64 fails { bjs.JsDiagnostic } {
+        let _vm: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let raw = WebJsAbi.read_bytes(OP_COPY_BYTES, from_js_val_id(val), mut dst, 0.0)
+            if raw == HANDLE_EXCEPTION.to_f64() || raw.is_nan() {
+                fail take_browser_error("failed to copy bytes from browser buffer")
+            }
+            validate_host_len(raw, dst.len()) catch {
+                _ => fail bjs.JsDiagnostic.new(.HostError, "browser host returned invalid byte copy length")
+            }
+        } else {
+            let _ = val.raw
+            let _ = dst.len()
+            fail non_wasm_error()
+        }
+    }
+
+    fn new_uint8_array_from_slice(vm: bjs.AppVmHandle, data: [u8]) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let _vm: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let raw = WebJsAbi.write_bytes(OP_NEW_UINT8_ARRAY, 0, data, 0.0)
+            checked_handle(raw, "failed to create browser Uint8Array")?
+        } else {
+            let _ = data.len()
+            fail non_wasm_error()
+        }
+    }
+
+    fn new_array_buffer_from_slice(vm: bjs.AppVmHandle, data: [u8]) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let _vm: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let raw = WebJsAbi.write_bytes(OP_NEW_ARRAY_BUFFER, 0, data, 0.0)
+            checked_handle(raw, "failed to create browser ArrayBuffer")?
+        } else {
+            let _ = data.len()
+            fail non_wasm_error()
+        }
+    }
+
+    fn submit_packed_ops(vm: bjs.AppVmHandle, ops: [u8], _dispatch: bjs.HostCallRequest -> bjs.HostCallResult) -> Vec<u8> fails { bjs.JsDiagnostic } {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let reply_raw = WebJsAbi.write_bytes(OP_SUBMIT_PACKED_OPS, vm_id.to_u32(), ops, 0.0)
+            let reply_val = checked_handle(reply_raw, "browser packed op batch failed")?
+            let reply_handle: u32 = from_js_val_id(reply_val)
+            let len_raw = WebJsAbi.value_op(OP_BYTE_LENGTH, reply_handle, 0, 0, 0.0)
+            if !len_raw.is_finite() || len_raw <= 0.0 || len_raw == HANDLE_EXCEPTION.to_f64() {
+                if reply_handle >= HANDLE_FIRST_DYNAMIC && reply_handle != HANDLE_EXCEPTION {
+                    let _ = WebJsAbi.value_op(OP_RELEASE, reply_handle, 0, 0, 0.0)
+                }
+                return []
+            }
+            let len: u64 = validate_host_len(len_raw, 67_108_864) catch {
+                _ => {
+                    if reply_handle >= HANDLE_FIRST_DYNAMIC && reply_handle != HANDLE_EXCEPTION {
+                        let _ = WebJsAbi.value_op(OP_RELEASE, reply_handle, 0, 0, 0.0)
+                    }
+                    fail bjs.JsDiagnostic.new(.HostError, "browser packed reply length invalid")
+                }
+            }
+            let out: Vec<u8> = zero_bytes(len)
+            let copied = WebJsAbi.read_bytes(OP_COPY_BYTES, reply_handle, mut out.items.slice_mut(0, len), 0.0)
+            if reply_handle >= HANDLE_FIRST_DYNAMIC && reply_handle != HANDLE_EXCEPTION {
+                let _ = WebJsAbi.value_op(OP_RELEASE, reply_handle, 0, 0, 0.0)
+            }
+            let actual = validate_host_len(copied, len) catch {
+                _ => fail bjs.JsDiagnostic.new(.HostError, "browser packed reply copy invalid")
+            }
+            out.truncate(actual)
+            out
+        } else {
+            let _ = vm_id
+            let _ = ops.len()
+            fail non_wasm_error()
+        }
+    }
+
+    fn bytecode_version() -> str {
+        "bjs-web-native-v1"
+    }
+
+    fn compile_bytecode(source: str, filename: str, strip: bjs.BytecodeStrip) -> Vec<u8> fails { bjs.JsDiagnostic } {
+        let _ = source.len()
+        let _ = filename.len()
+        let _ = strip
+        if std.os.target() is std.os.Os.Wasm {
+            fail bjs.JsDiagnostic.new(.CapDenied, "bjs_web.BrowserHost executes browser JS source, not QuickJS bytecode")
+        } else {
+            fail non_wasm_error()
+        }
+    }
+
+    fn eval_bytecode(vm: bjs.AppVmHandle, bytes: [u8], _dispatch: bjs.HostCallRequest -> bjs.HostCallResult) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let _vm: u64 = vm.id()
+        let _ = bytes.len()
+        if std.os.target() is std.os.Os.Wasm {
+            fail bjs.JsDiagnostic.new(.CapDenied, "bjs_web.BrowserHost executes browser JS source, not QuickJS bytecode")
+        } else {
+            fail non_wasm_error()
+        }
+    }
+
+    fn load_chunk(vm: bjs.AppVmHandle, specifier: str, payload: [u8], kind: bjs.ChunkPayloadKind, _dispatch: bjs.HostCallRequest -> bjs.HostCallResult) -> bjs.JsValId fails { bjs.JsDiagnostic } {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            if kind is .Bytecode {
+                fail bjs.JsDiagnostic.new(.CapDenied, "bjs_web.BrowserHost supports ChunkPayloadKind.Source only")
+            }
+            let packed: Vec<u8> = Vec.with_capacity(specifier.len() + payload.len() + 8)
+            push_str_prefixed(mut packed, specifier)
+            push_bytes_prefixed(mut packed, payload)
+            let raw = WebJsAbi.write_bytes(OP_LOAD_CHUNK, vm_id.to_u32(), packed.view_of(), 0.0)
+            checked_handle(raw, "browser chunk load failed")?
+        } else {
+            let _ = vm_id
+            let _ = specifier.len()
+            let _ = payload.len()
+            let _ = kind
+            fail non_wasm_error()
+        }
+    }
+
+    fn invalidate_module_cache(vm: bjs.AppVmHandle, specifier: str) -> () {
+        let vm_id: u64 = vm.id()
+        if std.os.target() is std.os.Os.Wasm {
+            let _ = WebJsAbi.write_bytes(OP_INVALIDATE_MODULE, vm_id.to_u32(), specifier, 0.0)
+        } else {
+            let _ = vm_id
+            let _ = specifier.len()
+        }
+    }
+}
+
+/// Complete browser JsAppHost service bundle for wasm32 builds.
+pub bundle BrowserHost = { WebJsAbi, JsAppHost.Browser }

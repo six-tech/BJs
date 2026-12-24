@@ -1,0 +1,237 @@
+namespace bjs.tests
+
+// Mirrors BDtcg's EprDiagEngine (6 exact Tier 1 JsEngine operations).
+priv layer CompatDiagEngine(diag_specifier: str, use_wrapper_spec: bool): bjs.JsEngine {
+    fn create(_config: bjs.EngineConfig) -> bjs.EngineHandle fails { bjs.JsDiagnostic } {
+        bjs.EngineHandle.new(1)
+    }
+
+    fn destroy(move h: bjs.EngineHandle) -> () {
+        let _ = bjs.EngineHandle.into_id(move h)
+    }
+
+    fn register_module(_h: bjs.EngineHandle, _specifier: str, _source: bjs.ModuleSource) -> () fails { bjs.JsDiagnostic } {}
+
+    fn register_native_module(_h: bjs.EngineHandle, _specifier: str, _exports: [bjs.NativeExportDesc]) -> () fails { bjs.JsDiagnostic } {}
+
+    fn eval_module(
+        _h: bjs.EngineHandle,
+        _entry: str,
+        _dispatch: (str, str, str) -> Result<str, bjs.HostError>,
+    ) -> str fails { bjs.JsDiagnostic } {
+        "null"
+    }
+
+    fn eval_expr(
+        _h: bjs.EngineHandle,
+        wrapper_spec: str,
+        _wrapper_src: str,
+        _args_json: str,
+        _dispatch: (str, str, str) -> Result<str, bjs.HostError>,
+    ) -> str fails { bjs.JsDiagnostic } {
+        let spec = if use_wrapper_spec { wrapper_spec.clone() } else { diag_specifier.clone() }
+        fail bjs.JsDiagnostic {
+            kind: .RuntimeThrow,
+            message: "Error: boom",
+            specifier: .Some(spec),
+            line: .Some(3),
+            column: .Some(5),
+            stack: .None,
+        }
+    }
+}
+
+// Mirrors BDtcg's EprEmptyMapCompiler (4 exact Tier 1 TsCompiler operations).
+priv layer CompatEmptyMapCompiler: bjs.TsCompiler {
+    fn check_expression(_src: str, _lang: bjs.SourceLang) -> () fails { bjs.JsDiagnostic } {}
+
+    fn compile_module(src: str, _lang: bjs.SourceLang, _options: bjs.CompileOptions) -> bjs.CompiledOutput fails { bjs.JsDiagnostic } {
+        bjs.CompiledOutput.new(src)
+    }
+
+    fn is_valid_identifier(name: str) -> bool {
+        !name.is_empty()
+    }
+
+    fn validate_dts(_source: str) -> () fails { bjs.JsDiagnostic } {}
+}
+
+priv fn diagnostic_kind_ordinal(kind: bjs.JsDiagnosticKind) -> u32 {
+    match kind {
+        .Syntax => 0
+        .Semantic => 1
+        .TypeStrip => 2
+        .Regex => 3
+        .FuelExhausted => 4
+        .MemoryLimit => 5
+        .StackOverflow => 6
+        .RuntimeThrow => 7
+        .CyclicImport => 8
+        .MissingModule => 9
+        .CapDenied => 10
+        .HostError => 11
+    }
+}
+
+test "tier1 compat: BDtcg-shape JsEngine and TsCompiler custom layers stay source-compatible" {
+    provide { CompatDiagEngine("other.js", false), CompatEmptyMapCompiler } {
+        let engine_config = bjs.EngineConfig {
+            memory_limit: 16_777_216,
+            stack_limit: 524_288,
+            step_budget: 1_000_000,
+            harden: true,
+        }
+        let handle = bjs.JsEngine.create(engine_config)?
+        defer bjs.JsEngine.destroy(move handle)
+        assert handle.id() == 1
+
+        bjs.JsEngine.register_module(handle, "expr:a", bjs.ModuleSource { lang: .JavaScript, code: "export default 1" })?
+        let native_exports = [
+            bjs.NativeExportDesc { name: "scale", arity: .Some(2) },
+            bjs.NativeExportDesc.new("identity"),
+        ]
+        bjs.JsEngine.register_native_module(handle, "host:math", native_exports)?
+
+        let mod_val = bjs.JsEngine.eval_module(handle, "expr:a") { _m, _e, _a =>
+            .Err(bjs.HostError { message: "unexpected" })
+        }?
+        assert mod_val == "null"
+
+        let diag_other: Option<bjs.JsDiagnostic> = try {
+            let _ = bjs.JsEngine.eval_expr(handle, "wrapper.js", "export default () => 1", "[]") { _m, _e, _a =>
+                .Err(bjs.HostError { message: "unexpected" })
+            }?
+            .None
+        } catch {
+            err => .Some(err)
+        }
+        assert diag_other is .Some(d)
+            && d.kind == .RuntimeThrow
+            && d.message == "Error: boom"
+            && d.specifier == .Some("other.js")
+            && d.line == .Some(3)
+            && d.column == .Some(5)
+            && d.stack is .None
+
+        bjs.TsCompiler.check_expression("1 + 2", .JavaScript)?
+        bjs.TsCompiler.check_expression("(1 as number) + 2", .TypeScript)?
+        let compiled = bjs.TsCompiler.compile_module(
+            "export default 123456",
+            .TypeScript,
+            bjs.CompileOptions {
+                source_map: true,
+                instrument_stack_checks: true,
+                freeze_specifier: .None,
+            },
+        )?
+        assert compiled.code == "export default 123456"
+        assert compiled.mappings.is_empty()
+        assert compiled.source_map_json is .None
+        assert bjs.TsCompiler.is_valid_identifier("tokenValue")
+        assert !bjs.TsCompiler.is_valid_identifier("")
+        bjs.TsCompiler.validate_dts("export declare const v: number")?
+    }
+
+    provide { CompatDiagEngine("", true), CompatEmptyMapCompiler } {
+        let handle = bjs.JsEngine.create(bjs.EngineConfig {})?
+        defer bjs.JsEngine.destroy(move handle)
+        let diag_match: Option<bjs.JsDiagnostic> = try {
+            let _ = bjs.JsEngine.eval_expr(handle, "expr://main.js", "export default () => 123456", "[]") { _m, _e, _a =>
+                .Ok("null")
+            }?
+            .None
+        } catch {
+            err => .Some(err)
+        }
+        assert diag_match is .Some(d)
+            && d.specifier == .Some("expr://main.js")
+            && d.line == .Some(3)
+            && d.column == .Some(5)
+    }
+}
+
+test "tier1 compat: BDtcg field sets and ValueDepth/ValueNodes diagnostic shapes stay intact" {
+    let full_config = bjs.EngineConfig {
+        memory_limit: 8_388_608,
+        stack_limit: 262_144,
+        step_budget: 250_000,
+        harden: true,
+        max_result_nodes: 4_000_000,
+    }
+    assert full_config.max_result_nodes == 4_000_000
+
+    let tier1_compile = bjs.CompileOptions {
+        source_map: true,
+        instrument_stack_checks: true,
+        freeze_specifier: .Some("dxn.dtcg/freeze"),
+    }
+    assert tier1_compile.source_map
+    assert tier1_compile.instrument_stack_checks
+    assert tier1_compile.freeze_specifier == .Some("dxn.dtcg/freeze")
+    assert !tier1_compile.emit_v3_sourcemap
+    assert !tier1_compile.allow_dynamic_import
+    assert !tier1_compile.minify
+    assert !tier1_compile.ascii_only
+
+    let tier1_out = bjs.CompiledOutput {
+        code: "export const n = 1",
+        imports: ["math"],
+        top_level: ["n"],
+        root_names: ["n"],
+        insertions: [bjs.TextInsertion { line: 0, col: 0, len: 6 }],
+        mappings: [bjs.SourceMapping { gen_line: 0, gen_col: 0, src_line: 0, src_col: 0 }],
+    }
+    assert tier1_out.code == "export const n = 1"
+    assert tier1_out.imports.len() == 1
+    assert tier1_out.insertions.len() == 1
+    assert tier1_out.mappings.len() == 1
+    assert tier1_out.source_map_json is .None
+
+    let js_src = bjs.ModuleSource.javascript("export const a = 1")
+    let ts_src = bjs.ModuleSource.typescript("export const a: number = 1")
+    assert js_src.lang == .JavaScript
+    assert ts_src.lang == .TypeScript
+
+    let host_err = bjs.HostError { message: "host failure" }
+    assert host_err.message == "host failure"
+
+    let depth_diag = bjs.JsDiagnostic.new(.RuntimeThrow, "result exceeds maximum value depth")
+    let nodes_diag = bjs.JsDiagnostic.new(.RuntimeThrow, "result exceeds maximum value nodes")
+    assert depth_diag.kind == .RuntimeThrow && depth_diag.message == "result exceeds maximum value depth"
+    assert nodes_diag.kind == .RuntimeThrow && nodes_diag.message == "result exceeds maximum value nodes"
+}
+
+test "tier1 compat: JsDiagnosticKind ordinals 0..11 and names are frozen" {
+    let kinds: [bjs.JsDiagnosticKind; 12] = [
+        .Syntax,
+        .Semantic,
+        .TypeStrip,
+        .Regex,
+        .FuelExhausted,
+        .MemoryLimit,
+        .StackOverflow,
+        .RuntimeThrow,
+        .CyclicImport,
+        .MissingModule,
+        .CapDenied,
+        .HostError,
+    ]
+    let expected_names: [str; 12] = [
+        "syntax",
+        "semantic",
+        "type_strip",
+        "regex",
+        "fuel_exhausted",
+        "memory_limit",
+        "stack_overflow",
+        "runtime_throw",
+        "cyclic_import",
+        "missing_module",
+        "cap_denied",
+        "host_error",
+    ]
+    for i in 0u64..12u64 {
+        assert diagnostic_kind_ordinal(kinds[i]) == i.to_u32()
+        assert bjs.JsDiagnosticKind.name(kinds[i]) == expected_names[i]
+    }
+}

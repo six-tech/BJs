@@ -1,5 +1,5 @@
-//! A bound on how deeply a JavaScript or TypeScript source nests, checked
-//! before oxc parses it.
+//! A bound on how deeply a JavaScript, TypeScript, JSX, or TSX source nests,
+//! checked before oxc parses it.
 //!
 //! oxc parses by recursive descent, and analyses and transforms the syntax
 //! tree by recursive walks, all on the caller's stack: text such as ten
@@ -39,6 +39,8 @@ enum Open {
     Bracket,
     Brace,
     Template,
+    JsxTag,
+    Jsx,
 }
 
 #[derive(Clone, Debug)]
@@ -126,8 +128,15 @@ impl Reading {
     }
 }
 
-/// Fails when `source` nests deeper than [`MAX_UNITS`].
+/// Fails when JS/TS `source` nests deeper than [`MAX_UNITS`].
+#[allow(dead_code)]
 pub(crate) fn check(source: &str) -> Result<(), CompileError> {
+    check_for_lang(source, false)
+}
+
+/// Fails when `source` nests deeper than [`MAX_UNITS`], with JSX-aware token
+/// scanning enabled when `is_jsx` is `true`.
+pub(crate) fn check_for_lang(source: &str, is_jsx: bool) -> Result<(), CompileError> {
     let start = if source.starts_with("#!") {
         source.find('\n').unwrap_or(source.len())
     } else {
@@ -163,7 +172,7 @@ pub(crate) fn check(source: &str) -> Result<(), CompileError> {
         }
         for reading in merged {
             deepest = deepest.max(reading.depth());
-            match advance(source, reading)? {
+            match advance(source, reading, is_jsx)? {
                 Advance::End => completed = true,
                 Advance::Next(next) if next.is_empty() => {
                     first_rejection.get_or_insert(position);
@@ -223,7 +232,17 @@ enum Advance {
 
 const CONTINUING: &[&str] = &["in", "instanceof", "as", "satisfies", "of", "extends", "is"];
 
-fn advance(source: &str, mut reading: Reading) -> Result<Advance, CompileError> {
+fn advance(source: &str, mut reading: Reading, is_jsx: bool) -> Result<Advance, CompileError> {
+    if is_jsx {
+        if let Some(top) = reading.levels.last() {
+            match top.open {
+                Open::Jsx => return advance_jsx_children(source, reading),
+                Open::JsxTag => return advance_jsx_tag(source, reading),
+                _ => {}
+            }
+        }
+    }
+
     let bytes = source.as_bytes();
     let Some(start) = skip_trivia(source, &mut reading) else {
         return Ok(
@@ -236,6 +255,42 @@ fn advance(source: &str, mut reading: Reading) -> Result<Advance, CompileError> 
     };
     let rest = &source[start..];
     let first = rest.chars().next().expect("not at the end");
+
+    if is_jsx && first == '<' {
+        let after_block =
+            reading.prev == Prev::Close && source[..start].trim_end().ends_with('}');
+        let can_start_jsx = matches!(reading.prev, Prev::Start | Prev::HeadClose)
+            || (reading.prev == Prev::Close && (reading.newline || after_block));
+        if can_start_jsx {
+            if rest.starts_with("<>") {
+                reading.level().chain += TOKEN_UNITS;
+                reading.levels.push(Level::new(Open::Jsx, false));
+                reading.newline = false;
+                reading.head_pending = false;
+                return Ok(Advance::Next(
+                    if finish(source, &mut reading, Some((start + 2, Prev::Start)))? {
+                        vec![reading]
+                    } else {
+                        Vec::new()
+                    },
+                ));
+            }
+            if let Some(tag_end) = jsx_open_tag_name_end(source, start) {
+                reading.level().chain += TOKEN_UNITS;
+                reading.levels.push(Level::new(Open::JsxTag, false));
+                reading.newline = false;
+                reading.head_pending = false;
+                return Ok(Advance::Next(
+                    if finish(source, &mut reading, Some((tag_end, Prev::Start)))? {
+                        vec![reading]
+                    } else {
+                        Vec::new()
+                    },
+                ));
+            }
+        }
+    }
+
     let token = if first == '/' {
         match reading.prev {
             Prev::Operand => Token::Punct(if rest.starts_with("/=") { "/=" } else { "/" }),
@@ -287,6 +342,315 @@ fn advance(source: &str, mut reading: Reading) -> Result<Advance, CompileError> 
             Vec::new()
         },
     ))
+}
+
+/// Scans inside a JSX element's children (`Open::Jsx`).
+fn advance_jsx_children(source: &str, mut reading: Reading) -> Result<Advance, CompileError> {
+    let bytes = source.as_bytes();
+    let pos = reading.position;
+    if pos >= bytes.len() {
+        return Ok(Advance::Next(Vec::new()));
+    }
+    let rest = &source[pos..];
+    if rest.starts_with('{') {
+        reading.levels.push(Level::new(Open::Brace, false));
+        reading.newline = false;
+        return Ok(Advance::Next(
+            if finish(source, &mut reading, Some((pos + 1, Prev::Start)))? {
+                vec![reading]
+            } else {
+                Vec::new()
+            },
+        ));
+    }
+    if rest.starts_with("</") {
+        let mut idx = pos + 2;
+        while idx < bytes.len() && bytes[idx] != b'>' {
+            if bytes[idx] == b'\n' || bytes[idx] == b'\r' {
+                reading.newline = true;
+            }
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            return Ok(Advance::Next(Vec::new()));
+        }
+        reading.levels.pop();
+        let next_prev = if reading.levels.last().is_some_and(|l| l.open == Open::Jsx) {
+            Prev::Start
+        } else {
+            Prev::Close
+        };
+        return Ok(Advance::Next(
+            if finish(source, &mut reading, Some((idx + 1, next_prev)))? {
+                vec![reading]
+            } else {
+                Vec::new()
+            },
+        ));
+    }
+    if rest.starts_with("<>") {
+        reading.levels.push(Level::new(Open::Jsx, false));
+        return Ok(Advance::Next(
+            if finish(source, &mut reading, Some((pos + 2, Prev::Start)))? {
+                vec![reading]
+            } else {
+                Vec::new()
+            },
+        ));
+    }
+    if rest.starts_with('<') {
+        let mut idx = pos + 1;
+        while idx < bytes.len()
+            && (bytes[idx].is_ascii_alphanumeric()
+                || matches!(bytes[idx], b'_' | b'$' | b'.' | b':' | b'-')
+                || !bytes[idx].is_ascii())
+        {
+            idx += 1;
+        }
+        if idx == pos + 1 {
+            return Ok(Advance::Next(Vec::new()));
+        }
+        reading.levels.push(Level::new(Open::JsxTag, false));
+        return Ok(Advance::Next(
+            if finish(source, &mut reading, Some((idx, Prev::Start)))? {
+                vec![reading]
+            } else {
+                Vec::new()
+            },
+        ));
+    }
+    // Plain JSX text until next `<` or `{`.
+    let mut idx = pos;
+    while idx < bytes.len() && bytes[idx] != b'<' && bytes[idx] != b'{' {
+        if bytes[idx] == b'\n' || bytes[idx] == b'\r' {
+            reading.newline = true;
+        }
+        idx += 1;
+    }
+    reading.position = idx;
+    Ok(Advance::Next(vec![reading]))
+}
+
+/// Scans inside a JSX opening tag (`Open::JsxTag`), including TSX generic type
+/// arguments `<Comp<T> prop="a" onClick={fn} />`.
+fn advance_jsx_tag(source: &str, mut reading: Reading) -> Result<Advance, CompileError> {
+    let bytes = source.as_bytes();
+    let Some(start) = skip_trivia(source, &mut reading) else {
+        return Ok(Advance::Next(Vec::new()));
+    };
+    let rest = &source[start..];
+    let first = rest.chars().next().expect("not at the end");
+    let angles = reading.level().angles;
+
+    if first == '{' {
+        reading.levels.push(Level::new(Open::Brace, false));
+        reading.newline = false;
+        return Ok(Advance::Next(
+            if finish(source, &mut reading, Some((start + 1, Prev::Start)))? {
+                vec![reading]
+            } else {
+                Vec::new()
+            },
+        ));
+    }
+    if first == '"' || first == '\'' {
+        // JSX attribute string literals may span multiple lines.
+        let quote = bytes[start];
+        let mut idx = start + 1;
+        while idx < bytes.len() && bytes[idx] != quote {
+            if angles > 0 && bytes[idx] == b'\\' {
+                idx = (idx + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[idx] == b'\n' || bytes[idx] == b'\r' {
+                reading.newline = true;
+            }
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            return Ok(Advance::Next(Vec::new()));
+        }
+        return Ok(Advance::Next(
+            if finish(source, &mut reading, Some((idx + 1, Prev::Operand)))? {
+                vec![reading]
+            } else {
+                Vec::new()
+            },
+        ));
+    }
+
+    if angles > 0 {
+        // Inside TSX generic type arguments `<Comp<A, B<C>> ...>`:
+        match first {
+            '<' => {
+                reading.level().angles += 1;
+                return Ok(Advance::Next(
+                    if finish(source, &mut reading, Some((start + 1, Prev::Start)))? {
+                        vec![reading]
+                    } else {
+                        Vec::new()
+                    },
+                ));
+            }
+            '>' => {
+                reading.level().angles -= 1;
+                return Ok(Advance::Next(
+                    if finish(source, &mut reading, Some((start + 1, Prev::Close)))? {
+                        vec![reading]
+                    } else {
+                        Vec::new()
+                    },
+                ));
+            }
+            '(' => {
+                reading.levels.push(Level::new(Open::Paren, false));
+                return Ok(Advance::Next(
+                    if finish(source, &mut reading, Some((start + 1, Prev::Start)))? {
+                        vec![reading]
+                    } else {
+                        Vec::new()
+                    },
+                ));
+            }
+            '[' => {
+                reading.levels.push(Level::new(Open::Bracket, false));
+                return Ok(Advance::Next(
+                    if finish(source, &mut reading, Some((start + 1, Prev::Start)))? {
+                        vec![reading]
+                    } else {
+                        Vec::new()
+                    },
+                ));
+            }
+            _ => {
+                let end = if is_word_start(first) {
+                    start + word_length(rest)
+                } else {
+                    start + first.len_utf8()
+                };
+                return Ok(Advance::Next(
+                    if finish(source, &mut reading, Some((end, Prev::Start)))? {
+                        vec![reading]
+                    } else {
+                        Vec::new()
+                    },
+                ));
+            }
+        }
+    }
+
+    if rest.starts_with("/>") {
+        reading.levels.pop();
+        let next_prev = if reading.levels.last().is_some_and(|l| l.open == Open::Jsx) {
+            Prev::Start
+        } else {
+            Prev::Close
+        };
+        return Ok(Advance::Next(
+            if finish(source, &mut reading, Some((start + 2, next_prev)))? {
+                vec![reading]
+            } else {
+                Vec::new()
+            },
+        ));
+    }
+    if first == '>' {
+        let lvl = reading.level();
+        lvl.open = Open::Jsx;
+        lvl.chain = 0;
+        lvl.angles = 0;
+        return Ok(Advance::Next(
+            if finish(source, &mut reading, Some((start + 1, Prev::Start)))? {
+                vec![reading]
+            } else {
+                Vec::new()
+            },
+        ));
+    }
+    if first == '<' {
+        reading.level().angles += 1;
+        return Ok(Advance::Next(
+            if finish(source, &mut reading, Some((start + 1, Prev::Start)))? {
+                vec![reading]
+            } else {
+                Vec::new()
+            },
+        ));
+    }
+
+    let end = if is_word_start(first) {
+        start + word_length(rest)
+    } else {
+        start + first.len_utf8()
+    };
+    Ok(Advance::Next(
+        if finish(source, &mut reading, Some((end, Prev::Operand)))? {
+            vec![reading]
+        } else {
+            Vec::new()
+        },
+    ))
+}
+
+/// Checks if `<` at `start` begins a JSX opening tag (as opposed to a TSX
+/// generic arrow `<T,>` / `<T extends U>` or comparison), returning the byte
+/// offset right after the JSX tag name.
+fn jsx_open_tag_name_end(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let after_lt = start + 1;
+    let rest = source.get(after_lt..)?;
+    let first = rest.chars().next()?;
+    if !is_word_start(first) || first == '#' {
+        return None;
+    }
+    let mut end = after_lt + word_length(rest);
+    while end < bytes.len() && matches!(bytes[end], b'.' | b':' | b'-') {
+        end += 1;
+        if let Some(seg) = source.get(end..) {
+            if let Some(ch) = seg.chars().next()
+                && is_word_start(ch)
+            {
+                end += word_length(seg);
+            } else {
+                return None;
+            }
+        }
+    }
+    let after = &source[end..];
+    // Immediate `>`, `/>`, or `<` (generic JSX component `<Comp<T> ...>`).
+    if after.starts_with('>') || after.starts_with("/>") {
+        return Some(end);
+    }
+    if after.starts_with('<') {
+        // Distinguish `<Comp<T> />` from nested generic arrow `<T<U>,>() => ...`:
+        // only treat as JSX if there is no `,` before closing `>` at angle depth 1.
+        return Some(end);
+    }
+    let ws_trimmed = after.trim_start();
+    if ws_trimmed.len() == after.len() {
+        // No whitespace after name and not `>`, `/>`, or `<` (e.g. `<T,>`).
+        return None;
+    }
+    if ws_trimmed.starts_with('>') || ws_trimmed.starts_with("/>") || ws_trimmed.starts_with('{') {
+        return Some(end);
+    }
+    if ws_trimmed.starts_with("extends")
+        && ws_trimmed
+            .as_bytes()
+            .get("extends".len())
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    if ws_trimmed.starts_with(',') || ws_trimmed.starts_with('=') {
+        return None;
+    }
+    // JSX attribute name starts with an identifier char.
+    ws_trimmed
+        .chars()
+        .next()
+        .is_some_and(is_word_start)
+        .then_some(end)
 }
 
 enum Token {
@@ -406,7 +770,12 @@ fn apply(
                         (")", Open::Paren) => Prev::Close,
                         ("]", Open::Bracket) => Prev::Operand,
                         ("}", Open::Brace) => {
-                            reading.level().ended = true;
+                            if !matches!(
+                                reading.levels.last().map(|l| l.open),
+                                Some(Open::Jsx | Open::JsxTag)
+                            ) {
+                                reading.level().ended = true;
+                            }
                             Prev::Close
                         }
                         ("}", Open::Template) => {

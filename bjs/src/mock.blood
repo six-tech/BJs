@@ -131,3 +131,417 @@ pub layer TsCompiler.Mock: TsCompiler {
         }
     }
 }
+
+/// Pure mock TsAnalyzer layer for contract testing without OXC.
+pub layer TsAnalyzer.Mock: TsAnalyzer {
+    fn parse_ast_json(source: str, lang: SourceLang, options: AstQueryOptions) -> str fails { JsDiagnostic } {
+        let _lang = lang
+        let _filename = options.filename
+        if source.trim().is_empty() {
+            fail JsDiagnostic.new(.Syntax, "source must not be empty")
+        }
+        "{\"imports\":[],\"exports\":[],\"components\":[]}"
+    }
+
+    fn scan_imports_full(source: str, lang: SourceLang, options: ImportScanOptions) -> ImportScanResult fails { JsDiagnostic } {
+        let _lang = lang
+        if source.trim().is_empty() {
+            fail JsDiagnostic.new(.Syntax, "source must not be empty")
+        }
+        let has_dyn = source.contains("import(")
+        if has_dyn && !options.allow_dynamic_import {
+            fail JsDiagnostic.new(.Semantic, "dynamic import() is not allowed")
+        }
+        if options.freeze_specifier is .Some(spec) {
+            if !spec.is_empty() && source.contains(spec) {
+                fail JsDiagnostic.new(.Semantic, "import of internal freeze module is forbidden")
+            }
+        }
+        ImportScanResult { entries: [], has_dynamic_import: has_dyn }
+    }
+
+    fn strip_types_preserve_spans(source: str, lang: SourceLang, options: StripSpanOptions) -> str fails { JsDiagnostic } {
+        let _lang = lang
+        if source.trim().is_empty() {
+            fail JsDiagnostic.new(.Syntax, "source must not be empty")
+        }
+        if options.wrap_async_iife {
+            "(async () => {$source\n})()"
+        } else {
+            source.clone()
+        }
+    }
+
+    fn lookup_sourcemap(map_json: str, gen_line: u32, gen_col: u32) -> Option<OriginalPosition> fails { JsDiagnostic } {
+        if map_json.trim().is_empty() {
+            fail JsDiagnostic.new(.Syntax, "sourcemap JSON must not be empty")
+        }
+        if !map_json.contains("\"version\":3") && !map_json.contains("\"version\": 3") {
+            fail JsDiagnostic.new(.Syntax, "sourcemap JSON must declare version 3")
+        }
+        .Some(OriginalPosition { source: "input.ts", line: gen_line, column: gen_col })
+    }
+}
+
+priv fn mock_dispatch_val(result: HostCallResult) -> JsValId fails { JsDiagnostic } {
+    match result {
+        .Value(val) => val
+        .Constructed { host_id } => JsValId.new(host_id.raw + 100)
+        .Bytes(_) => JsValId.new(7)
+        .Throw(diag) => fail diag.clone()
+    }
+}
+
+priv fn copy_val_slice(values: [JsValId]) -> Vec<JsValId> {
+    let out: Vec<JsValId> = Vec.with_capacity(values.len())
+    for v in values {
+        out.push(v)
+    }
+    out
+}
+
+priv fn copy_byte_slice(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+/// Pure mock JsAppHost layer for Tier 2 contract testing without a native JS VM.
+pub layer JsAppHost.Mock: JsAppHost {
+    fn create_app(config: AppVmConfig) -> AppVmHandle fails { JsDiagnostic } {
+        if config.memory_limit == 0 {
+            fail JsDiagnostic.new(.MemoryLimit, "memory limit must be positive")
+        }
+        if config.stack_limit == 0 {
+            fail JsDiagnostic.new(.StackOverflow, "stack limit must be positive")
+        }
+        AppVmHandle.new(1)
+    }
+
+    fn destroy_app(move vm: AppVmHandle) -> () {
+        let _id: u64 = vm.into_id()
+    }
+
+    fn stop_app(vm: AppVmHandle) -> () {
+        let _id: u64 = vm.id()
+    }
+
+    fn is_oom(vm: AppVmHandle) -> bool {
+        let _id: u64 = vm.id()
+        false
+    }
+
+    fn is_finalizing(vm: AppVmHandle) -> bool {
+        let _id: u64 = vm.id()
+        false
+    }
+
+    fn set_call_budget_ms(vm: AppVmHandle, budget_ms: u64) -> () {
+        let _id: u64 = vm.id()
+        let _budget: u64 = budget_ms
+    }
+
+    fn run_gc(vm: AppVmHandle) -> () {
+        let _id: u64 = vm.id()
+    }
+
+    fn drain_microtasks(vm: AppVmHandle, max_jobs: u32, dispatch: HostCallRequest -> HostCallResult) -> DrainStatus fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        if max_jobs == 0 {
+            return .BudgetHit
+        }
+        match dispatch(HostCallRequest { kind: .Method, name: "microtask" }) {
+            .Throw(diag) => .UncaughtException(diag)
+            _ => .Idle
+        }
+    }
+
+    fn drain_rejections(vm: AppVmHandle) -> Vec<UnhandledRejection> {
+        let _id: u64 = vm.id()
+        []
+    }
+
+    fn register_class(vm: AppVmHandle, desc: NativeClassDesc) -> ClassId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        if desc.name.is_empty() {
+            fail JsDiagnostic.new(.Semantic, "native class name must not be empty")
+        }
+        ClassId.new(1)
+    }
+
+    fn new_native_object(vm: AppVmHandle, class_id: ClassId, host_id: HostObjectId) -> JsValId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        if class_id.raw == 0 {
+            fail JsDiagnostic.new(.Semantic, "invalid native class id")
+        }
+        JsValId.new(host_id.raw + 100)
+    }
+
+    fn wrap_or_get_native_object(vm: AppVmHandle, class_id: ClassId, host_id: HostObjectId) -> JsValId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        if class_id.raw == 0 {
+            fail JsDiagnostic.new(.Semantic, "invalid native class id")
+        }
+        JsValId.new(host_id.raw + 100)
+    }
+
+    fn get_native_host_id(vm: AppVmHandle, val: JsValId, class_id: ClassId) -> Option<HostObjectId> {
+        let _id: u64 = vm.id()
+        if class_id.raw == 0 || val.raw < 100 {
+            .None
+        } else {
+            .Some(HostObjectId.new(val.raw - 100))
+        }
+    }
+
+    fn set_gc_refs(vm: AppVmHandle, host_id: HostObjectId, children: [JsValId]) -> () fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        let _host: u64 = host_id.raw
+        let _count: u64 = children.len()
+    }
+
+    fn drain_finalized(vm: AppVmHandle) -> Vec<FinalizedObject> {
+        let _id: u64 = vm.id()
+        []
+    }
+
+    fn dup_val(vm: AppVmHandle, val: JsValId) -> JsValId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        val
+    }
+
+    fn free_val(vm: AppVmHandle, val: JsValId) -> () {
+        let _id: u64 = vm.id()
+        let _raw: u64 = val.raw
+    }
+
+    fn val_tag(vm: AppVmHandle, val: JsValId) -> JsValTag {
+        let _id: u64 = vm.id()
+        match val.raw {
+            0 => .Undefined
+            1 => .Null
+            2 | 3 => .Bool
+            4 => .Int32
+            5 => .Float64
+            6 => .String
+            7 => .TypedArray
+            8 => .ArrayBuffer
+            _ => .NativeObject
+        }
+    }
+
+    fn same_value(vm: AppVmHandle, a: JsValId, b: JsValId) -> bool {
+        let _id: u64 = vm.id()
+        a.raw == b.raw
+    }
+
+    fn new_undefined(vm: AppVmHandle) -> JsValId {
+        let _id: u64 = vm.id()
+        JsValId.new(0)
+    }
+
+    fn new_null(vm: AppVmHandle) -> JsValId {
+        let _id: u64 = vm.id()
+        JsValId.new(1)
+    }
+
+    fn new_bool(vm: AppVmHandle, value: bool) -> JsValId {
+        let _id: u64 = vm.id()
+        if value { JsValId.new(3) } else { JsValId.new(2) }
+    }
+
+    fn new_i32(vm: AppVmHandle, value: i32) -> JsValId {
+        let _id: u64 = vm.id()
+        let _v: i32 = value
+        JsValId.new(4)
+    }
+
+    fn new_f64(vm: AppVmHandle, value: f64) -> JsValId {
+        let _id: u64 = vm.id()
+        let _v: f64 = value
+        JsValId.new(5)
+    }
+
+    fn new_str(vm: AppVmHandle, value: str) -> JsValId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        let _len: u64 = value.len()
+        JsValId.new(6)
+    }
+
+    fn as_bool(vm: AppVmHandle, val: JsValId) -> Option<bool> {
+        let _id: u64 = vm.id()
+        if val.raw == 2 {
+            .Some(false)
+        } else if val.raw == 3 {
+            .Some(true)
+        } else {
+            .None
+        }
+    }
+
+    fn as_i32(vm: AppVmHandle, val: JsValId) -> Option<i32> {
+        let _id: u64 = vm.id()
+        if val.raw == 4 { .Some(0) } else { .None }
+    }
+
+    fn as_f64(vm: AppVmHandle, val: JsValId) -> Option<f64> {
+        let _id: u64 = vm.id()
+        if val.raw == 5 { .Some(0.0) } else { .None }
+    }
+
+    fn as_str(vm: AppVmHandle, val: JsValId) -> Option<str> fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        if val.raw == 6 { .Some("") } else { .None }
+    }
+
+    fn get_prop(vm: AppVmHandle, obj: JsValId, key: str) -> JsValId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        let _obj: u64 = obj.raw
+        if key.is_empty() {
+            fail JsDiagnostic.new(.Semantic, "property key must not be empty")
+        }
+        JsValId.new(0)
+    }
+
+    fn set_prop(vm: AppVmHandle, obj: JsValId, key: str, val: JsValId) -> () fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        let _obj: u64 = obj.raw
+        let _val: u64 = val.raw
+        if key.is_empty() {
+            fail JsDiagnostic.new(.Semantic, "property key must not be empty")
+        }
+    }
+
+    fn eval_script(vm: AppVmHandle, filename: str, source: str, dispatch: HostCallRequest -> HostCallResult) -> JsValId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        if source.trim().is_empty() {
+            fail JsDiagnostic {
+                kind: .Syntax
+                message: "script source must not be empty"
+                specifier: .Some(filename.clone())
+            }
+        }
+        mock_dispatch_val(dispatch(HostCallRequest { kind: .Call, name: filename.clone() }))?
+    }
+
+    fn eval_module_app(vm: AppVmHandle, specifier: str, source: str, dispatch: HostCallRequest -> HostCallResult) -> JsValId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        if specifier.is_empty() {
+            fail JsDiagnostic.new(.MissingModule, "module specifier must not be empty")
+        }
+        if source.trim().is_empty() {
+            fail JsDiagnostic {
+                kind: .Syntax
+                message: "module source must not be empty"
+                specifier: .Some(specifier.clone())
+            }
+        }
+        mock_dispatch_val(dispatch(HostCallRequest { kind: .ModuleResolve, name: specifier.clone() }))?
+    }
+
+    fn call_fn(vm: AppVmHandle, callee: JsValId, receiver: JsValId, args: [JsValId], dispatch: HostCallRequest -> HostCallResult) -> JsValId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        let _callee: u64 = callee.raw
+        let req = HostCallRequest {
+            kind: .Call
+            receiver
+            args: copy_val_slice(args)
+        }
+        mock_dispatch_val(dispatch(req))?
+    }
+
+    fn byte_length(vm: AppVmHandle, val: JsValId) -> Option<u64> {
+        let _id: u64 = vm.id()
+        if val.raw == 7 || val.raw == 8 { .Some(0) } else { .None }
+    }
+
+    fn copy_bytes_from_val(vm: AppVmHandle, val: JsValId, mut dst: [u8]) -> u64 fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        let _cap: u64 = dst.len()
+        if val.raw != 7 && val.raw != 8 {
+            fail JsDiagnostic.new(.RuntimeThrow, "value is not a binary buffer")
+        }
+        0
+    }
+
+    fn new_uint8_array_from_slice(vm: AppVmHandle, data: [u8]) -> JsValId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        let _len: u64 = data.len()
+        JsValId.new(7)
+    }
+
+    fn new_array_buffer_from_slice(vm: AppVmHandle, data: [u8]) -> JsValId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        let _len: u64 = data.len()
+        JsValId.new(8)
+    }
+
+    fn submit_packed_ops(vm: AppVmHandle, ops: [u8], dispatch: HostCallRequest -> HostCallResult) -> Vec<u8> fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        let req = HostCallRequest {
+            kind: .PackedOp
+            payload: copy_byte_slice(ops)
+        }
+        match dispatch(req) {
+            .Bytes(reply) => reply
+            .Throw(diag) => fail diag
+            _ => []
+        }
+    }
+
+    fn bytecode_version() -> str {
+        "mock-bytecode-v1"
+    }
+
+    fn compile_bytecode(source: str, filename: str, strip: BytecodeStrip) -> Vec<u8> fails { JsDiagnostic } {
+        if source.trim().is_empty() {
+            fail JsDiagnostic {
+                kind: .Syntax
+                message: "bytecode source must not be empty"
+                specifier: .Some(filename.clone())
+            }
+        }
+        let tag: u8 = match strip {
+            .Nothing => 0
+            .Source => 1
+            .All => 2
+        }
+        let out: Vec<u8> = Vec.with_capacity(source.len() + 1)
+        out.push(tag)
+        for i in 0..source.len() {
+            out.push(source.byte(i))
+        }
+        out
+    }
+
+    fn eval_bytecode(vm: AppVmHandle, bytes: [u8], dispatch: HostCallRequest -> HostCallResult) -> JsValId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        if bytes.len() == 0 {
+            fail JsDiagnostic.new(.Syntax, "bytecode buffer must not be empty")
+        }
+        mock_dispatch_val(dispatch(HostCallRequest { kind: .Call, name: "bytecode" }))?
+    }
+
+    fn load_chunk(vm: AppVmHandle, specifier: str, payload: [u8], kind: ChunkPayloadKind, dispatch: HostCallRequest -> HostCallResult) -> JsValId fails { JsDiagnostic } {
+        let _id: u64 = vm.id()
+        let _kind = kind
+        if specifier.is_empty() {
+            fail JsDiagnostic.new(.MissingModule, "chunk specifier must not be empty")
+        }
+        if payload.len() == 0 {
+            fail JsDiagnostic {
+                kind: .Syntax
+                message: "chunk payload must not be empty"
+                specifier: .Some(specifier.clone())
+            }
+        }
+        mock_dispatch_val(dispatch(HostCallRequest { kind: .ModuleResolve, name: specifier.clone() }))?
+    }
+
+    fn invalidate_module_cache(vm: AppVmHandle, specifier: str) -> () {
+        let _id: u64 = vm.id()
+        let _spec: u64 = specifier.len()
+    }
+}
