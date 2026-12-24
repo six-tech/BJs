@@ -1,0 +1,350 @@
+namespace bjs_web
+
+priv fn check_handle_err<T>(res: Result<T, HandleError>, expected: HandleError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err == expected
+    }
+}
+
+priv fn check_cap_denied<T>(res: Result<T, bjs.JsDiagnostic>) {
+    match res {
+        .Ok(_) => assert false
+        .Err(diag) => {
+            assert diag.kind == .CapDenied
+            assert diag.message == "bjs_web.BrowserHost requires wasm32 target"
+        }
+    }
+}
+
+priv fn test_dispatch(_req: bjs.HostCallRequest) -> bjs.HostCallResult {
+    .Value(bjs.JsValId.new(0))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn verify_zero_alloc_handle_cycle(mut table: HandleTable) fails { HandleError } {
+    for _ in 0u32..32u32 {
+        let h = table.alloc(1)?
+        let _ = table.retain(h)?
+        assert !table.release(h)?
+        assert table.release(h)?
+    }
+}
+
+test "packed handle bit layout and immortal sentinels" {
+    assert HANDLE_INDEX_BITS == 20
+    assert HANDLE_INDEX_MASK == 0x000F_FFFF
+    assert HANDLE_MAX_GENERATION == 4095
+    assert is_immortal_handle(HANDLE_UNDEFINED)
+    assert is_immortal_handle(HANDLE_NULL)
+    assert is_immortal_handle(HANDLE_FALSE)
+    assert is_immortal_handle(HANDLE_TRUE)
+    assert !is_immortal_handle(HANDLE_FIRST_DYNAMIC)
+    assert is_exception_handle(HANDLE_EXCEPTION)
+    assert !is_exception_handle(HANDLE_UNDEFINED)
+
+    // Verify high-bit generation (>= 2048) packs and unpacks cleanly without truncation.
+    let h_high: u32 = pack_handle(4, 2048)
+    assert h_high == 0x8000_0004
+    assert handle_index(h_high) == 4
+    assert handle_generation(h_high) == 2048
+
+    let h_max: u32 = pack_handle(HANDLE_INDEX_MASK - 1, HANDLE_MAX_GENERATION)
+    assert h_max == 0xFFFF_FFFE
+    assert !is_exception_handle(h_max)
+    assert handle_index(h_max) == HANDLE_INDEX_MASK - 1
+    assert handle_generation(h_max) == HANDLE_MAX_GENERATION
+
+    let val_id = to_js_val_id(h_high)
+    assert from_js_val_id(val_id) == h_high
+}
+
+test "HandleTable alloc retain release and generation checking" {
+    let table = HandleTable.new()
+    assert table.slot_count() == 4
+    assert table.live_count() == 0
+    assert table.is_live(HANDLE_UNDEFINED)
+    assert table.is_live(HANDLE_NULL)
+    assert table.is_live(HANDLE_FALSE)
+    assert table.is_live(HANDLE_TRUE)
+    assert !table.is_live(HANDLE_EXCEPTION)
+
+    let h0 = table.alloc(10)?
+    assert handle_index(h0) == 4
+    assert handle_generation(h0) == 0
+    assert table.is_live(h0)
+    assert table.slot_tag(h0)? == 10
+    assert table.ref_count(h0) == 1
+    assert table.live_count() == 1
+
+    // Retain increments refs; first release keeps handle live.
+    assert table.retain(h0)? == h0
+    assert table.ref_count(h0) == 2
+    assert !table.release(h0)?
+    assert table.is_live(h0)
+    assert table.ref_count(h0) == 1
+
+    // Second release frees slot and bumps generation.
+    assert table.release(h0)?
+    assert !table.is_live(h0)
+    assert table.live_count() == 0
+    assert table.free_count() == 1
+    check_handle_err(try table.slot_tag(h0), .StaleHandle)
+    check_handle_err(try table.retain(h0), .StaleHandle)
+    check_handle_err(try table.release(h0), .StaleHandle)
+
+    // Reallocating reuses slot 4 with generation 1; old handle h0 stays stale.
+    let h1 = table.alloc(20)?
+    assert handle_index(h1) == 4
+    assert handle_generation(h1) == 1
+    assert h1 != h0
+    assert table.is_live(h1)
+    assert !table.is_live(h0)
+    assert table.slot_tag(h1)? == 20
+    check_handle_err(try table.slot_tag(h0), .StaleHandle)
+}
+
+test "HandleTable immortals and exception sentinel are immutable" {
+    let table = HandleTable.new()
+    for immortal in 0u32..4u32 {
+        assert table.retain(immortal)? == immortal
+        assert !table.release(immortal)?
+        assert table.is_live(immortal)
+        assert table.slot_tag(immortal)? == immortal
+    }
+    assert table.live_count() == 0
+    assert table.free_count() == 0
+    assert table.resting_count() == 0
+
+    check_handle_err(try table.retain(HANDLE_EXCEPTION), .StaleHandle)
+    check_handle_err(try table.release(HANDLE_EXCEPTION), .StaleHandle)
+    check_handle_err(try table.slot_tag(HANDLE_EXCEPTION), .StaleHandle)
+}
+
+test "HandleTable generation wrap quarantines slot in resting until flush" {
+    let table = HandleTable.new()
+    // Cycle slot 4 across all 4096 generations (0..=4095).
+    for expected_gen in 0u32..=HANDLE_MAX_GENERATION {
+        let h = table.alloc(7)?
+        assert handle_index(h) == 4
+        assert handle_generation(h) == expected_gen
+        assert table.release(h)?
+    }
+
+    // After generation 4095 releases, slot 4 MUST be quarantined in resting, NOT free_slots.
+    assert table.live_count() == 0
+    assert table.free_count() == 0
+    assert table.resting_count() == 1
+
+    // Allocating before flush_resting must allocate a fresh slot 5 instead of reusing resting slot 4.
+    let h_next = table.alloc(99)?
+    assert handle_index(h_next) == 5
+    assert handle_generation(h_next) == 0
+    assert table.resting_count() == 1
+
+    // Once quiescent, flush_resting returns slot 4 to free_slots with generation reset to 0.
+    let flushed = table.flush_resting()
+    assert flushed == 1
+    assert table.resting_count() == 0
+    assert table.free_count() == 1
+
+    let h_reborn = table.alloc(123)?
+    assert handle_index(h_reborn) == 4
+    assert handle_generation(h_reborn) == 0
+    assert table.slot_tag(h_reborn)? == 123
+}
+
+test "InstanceSlab 1-based identity preservation and idempotent release" {
+    let slab = InstanceSlab.new()
+    let c1 = bjs.ClassId.new(1)
+    let c2 = bjs.ClassId.new(2)
+    let h10 = bjs.HostObjectId.new(10)
+    let h20 = bjs.HostObjectId.new(20)
+    let h30 = bjs.HostObjectId.new(30)
+
+    assert slab.get(0) is .None
+    assert slab.release(0) is .None
+
+    let id1 = slab.keep(c1, h10)
+    assert id1 == 1
+    assert slab.live_count() == 1
+    // Keeping same host_id again preserves wrapper identity without allocating a new slot.
+    assert slab.keep(c1, h10) == 1
+    assert slab.live_count() == 1
+    assert slab.lookup_by_host(h10) == .Some(1)
+
+    let id2 = slab.keep(c2, h20)
+    assert id2 == 2
+    assert slab.live_count() == 2
+    assert slab.get(1) == .Some(InstanceEntry { class_id: c1, host_id: h10 })
+    assert slab.get(2) == .Some(InstanceEntry { class_id: c2, host_id: h20 })
+
+    // Releasing id1 returns its entry; second release is an idempotent no-op.
+    assert slab.release(id1) == .Some(InstanceEntry { class_id: c1, host_id: h10 })
+    assert slab.release(id1) is .None
+    assert slab.get(id1) is .None
+    assert slab.lookup_by_host(h10) is .None
+    assert slab.live_count() == 1
+
+    // Next keep reuses freed slot 1 cleanly.
+    let id3 = slab.keep(c2, h30)
+    assert id3 == 1
+    assert slab.live_count() == 2
+    assert slab.get(1) == .Some(InstanceEntry { class_id: c2, host_id: h30 })
+}
+
+test "TraceEdge owner tags and validate_host_len bounds" {
+    assert TraceOwnerKind.tag(.ClassPeer) == 0
+    assert TraceOwnerKind.tag(.Accessor) == 1
+    assert TraceOwnerKind.tag(.Node) == 2
+
+    let edge = TraceEdge.new(.ClassPeer, 7, 3, pack_handle(4, 2))
+    assert edge.kind == .ClassPeer
+    assert edge.owner == 7
+    assert edge.generation == 3
+    assert handle_index(edge.value_handle) == 4
+    assert handle_generation(edge.value_handle) == 2
+
+    // Valid host lengths within capacity.
+    assert validate_host_len(0.0, 0)? == 0
+    assert validate_host_len(512.0, 512)? == 512
+    assert validate_host_len(42.0, 128)? == 42
+
+    // Out-of-bounds, negative, fractional, NaN, Inf, and EXCEPTION lengths fail.
+    check_handle_err(try validate_host_len(513.0, 512), .InvalidLength)
+    check_handle_err(try validate_host_len(-1.0, 512), .InvalidLength)
+    check_handle_err(try validate_host_len(1.5, 512), .InvalidLength)
+    check_handle_err(try validate_host_len(std.f64.NAN, 512), .InvalidLength)
+    check_handle_err(try validate_host_len(std.f64.INFINITY, 512), .InvalidLength)
+    check_handle_err(try validate_host_len(HANDLE_EXCEPTION.to_f64(), 512), .InvalidLength)
+}
+
+test "unpack_primitives decodes op-49 binary layout and rejects truncated input" {
+    let buf: Vec<u8> = []
+    // count = 2
+    buf.push(2)
+    buf.push(0)
+    buf.push(0)
+    buf.push(0)
+    // entry 0: key "a", tag 3 (number 2.5 = 0x4004_0000_0000_0000)
+    buf.push(1)
+    buf.push(0)
+    buf.push(0)
+    buf.push(0)
+    buf.push('a')
+    buf.push(3)
+    let num_val: f64 = 2.5
+    let bits: u64 = num_val.to_bits()
+    for shift in 0u64..8u64 {
+        buf.push(((bits >> (shift * 8)) & 0xFF).to_u8())
+    }
+    // entry 1: key "b", tag 4 (string "hi")
+    buf.push(1)
+    buf.push(0)
+    buf.push(0)
+    buf.push(0)
+    buf.push('b')
+    buf.push(4)
+    buf.push(2)
+    buf.push(0)
+    buf.push(0)
+    buf.push(0)
+    buf.push('h')
+    buf.push('i')
+
+    let entries = unpack_primitives(buf.view_of(), true)?
+    assert entries.len() == 2
+    assert entries[0] == PackedEntry { key: "a", value: .Number(2.5) }
+    assert entries[1] == PackedEntry { key: "b", value: .String("hi") }
+
+    // Truncated buffers must fail cleanly.
+    let short_hdr: [u8; 2] = [1, 0]
+    check_handle_err(try unpack_primitives(short_hdr, false), .TruncatedBuffer)
+    let bad_str: [u8; 10] = [1, 0, 0, 0, 4, 0xFF, 0xFF, 0xFF, 0xFF, 'x']
+    check_handle_err(try unpack_primitives(bad_str, false), .TruncatedBuffer)
+}
+
+test "BrowserHost non-Wasm guard prunes Wasm imports and returns CapDenied" {
+    provide { BrowserHost } {
+        assert !(std.os.target() is std.os.Os.Wasm)
+        assert bjs.JsAppHost.bytecode_version() == "bjs-web-native-v1"
+
+        let created_res = try bjs.JsAppHost.create_app(bjs.AppVmConfig {})
+        match move created_res {
+            .Ok(created_vm) => {
+                bjs.JsAppHost.destroy_app(move created_vm)
+                assert false
+            }
+            .Err(diag) => {
+                assert diag.kind == .CapDenied
+                assert diag.message == "bjs_web.BrowserHost requires wasm32 target"
+            }
+        }
+        check_cap_denied(try bjs.JsAppHost.compile_bytecode("1 + 1", "a.js", .Nothing))
+
+        // Verify infallible operations and non-Wasm CapDenied guards using a synthetic handle.
+        let vm = bjs.AppVmHandle.new(1)
+        assert !bjs.JsAppHost.is_oom(vm)
+        assert !bjs.JsAppHost.is_finalizing(vm)
+        bjs.JsAppHost.set_call_budget_ms(vm, 250)
+        bjs.JsAppHost.run_gc(vm)
+        bjs.JsAppHost.stop_app(vm)
+        assert bjs.JsAppHost.drain_rejections(vm).len() == 0
+        assert bjs.JsAppHost.drain_finalized(vm).len() == 0
+
+        let u = bjs.JsAppHost.new_undefined(vm)
+        let n = bjs.JsAppHost.new_null(vm)
+        let f = bjs.JsAppHost.new_bool(vm, false)
+        let t = bjs.JsAppHost.new_bool(vm, true)
+        assert bjs.JsAppHost.val_tag(vm, u) == .Undefined
+        assert bjs.JsAppHost.val_tag(vm, n) == .Null
+        assert bjs.JsAppHost.val_tag(vm, f) == .Bool
+        assert bjs.JsAppHost.val_tag(vm, t) == .Bool
+        assert bjs.JsAppHost.as_bool(vm, f) == .Some(false)
+        assert bjs.JsAppHost.as_bool(vm, t) == .Some(true)
+        assert bjs.JsAppHost.as_bool(vm, u) is .None
+        assert bjs.JsAppHost.same_value(vm, t, t)
+        assert !bjs.JsAppHost.same_value(vm, f, t)
+
+        bjs.JsAppHost.free_val(vm, u)
+        bjs.JsAppHost.free_val(vm, bjs.JsValId.new(4))
+        assert bjs.JsAppHost.as_i32(vm, bjs.JsValId.new(4)) is .None
+        assert bjs.JsAppHost.as_f64(vm, bjs.JsValId.new(4)) is .None
+        assert bjs.JsAppHost.byte_length(vm, bjs.JsValId.new(4)) is .None
+        assert bjs.JsAppHost.get_native_host_id(vm, bjs.JsValId.new(4), bjs.ClassId.new(1)) is .None
+
+        check_cap_denied(try bjs.JsAppHost.dup_val(vm, bjs.JsValId.new(4)))
+        check_cap_denied(try bjs.JsAppHost.new_str(vm, "hello"))
+        check_cap_denied(try bjs.JsAppHost.as_str(vm, bjs.JsValId.new(4)))
+        check_cap_denied(try bjs.JsAppHost.get_prop(vm, bjs.JsValId.new(4), "x"))
+        check_cap_denied(try bjs.JsAppHost.set_prop(vm, bjs.JsValId.new(4), "x", t))
+        check_cap_denied(try bjs.JsAppHost.register_class(vm, bjs.NativeClassDesc { name: "Node" }))
+        check_cap_denied(try bjs.JsAppHost.new_native_object(vm, bjs.ClassId.new(1), bjs.HostObjectId.new(7)))
+        check_cap_denied(try bjs.JsAppHost.wrap_or_get_native_object(vm, bjs.ClassId.new(1), bjs.HostObjectId.new(7)))
+        check_cap_denied(try bjs.JsAppHost.set_gc_refs(vm, bjs.HostObjectId.new(7), []))
+        check_cap_denied(try bjs.JsAppHost.drain_microtasks(vm, 16, test_dispatch))
+        check_cap_denied(try bjs.JsAppHost.eval_script(vm, "a.js", "1 + 1", test_dispatch))
+        check_cap_denied(try bjs.JsAppHost.eval_module_app(vm, "app.js", "export default 1", test_dispatch))
+        check_cap_denied(try bjs.JsAppHost.call_fn(vm, bjs.JsValId.new(4), u, [], test_dispatch))
+        check_cap_denied(try bjs.JsAppHost.new_uint8_array_from_slice(vm, b"abc"))
+        check_cap_denied(try bjs.JsAppHost.new_array_buffer_from_slice(vm, b"abc"))
+        let dst: [u8; 4] = [0; 4]
+        check_cap_denied(try bjs.JsAppHost.copy_bytes_from_val(vm, bjs.JsValId.new(4), mut dst))
+        check_cap_denied(try bjs.JsAppHost.submit_packed_ops(vm, b"op", test_dispatch))
+        check_cap_denied(try bjs.JsAppHost.eval_bytecode(vm, b"bc", test_dispatch))
+        check_cap_denied(try bjs.JsAppHost.load_chunk(vm, "chunk.js", b"1", .Source, test_dispatch))
+        bjs.JsAppHost.invalidate_module_cache(vm, "chunk.js")
+
+        bjs.JsAppHost.destroy_app(move vm)
+    }
+}
+
+test "HandleTable steady-state recycle executes with zero heap allocations" {
+    let table = HandleTable.new()
+    // Warm up one dynamic slot and one free_slots entry before measuring steady-state budget.
+    let seed = table.alloc(1)?
+    assert table.release(seed)?
+    verify_zero_alloc_handle_cycle(mut table)?
+    assert table.live_count() == 0
+    assert table.free_count() == 1
+}

@@ -1,4 +1,7 @@
 /// Browser native JS engine bridge implementing bjs.JsAppHost for wasm32.
+/// Note: Wasm app host packages linking against `bjs_web` supply
+/// `common: Link { ld_flags: ["--allow-undefined"] }` on their wasm32 target;
+/// omitted here because native linkers (`lld-link` / `ld64`) reject `--allow-undefined`.
 Package {
     name: "bjs_web"
     version: "0.1.3"
@@ -7,4 +10,7 @@ Package {
     deps: [
         Dep { name: "bjs" }
     ]
+    ffi: Ffi {
+        symbols: ["tinto_bjs_*"]
+    }
 }
