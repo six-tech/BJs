@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.19"
+  BLOOD_VERSION: "0.0.22"
 
 jobs:
   verify:
@@ -78,57 +78,188 @@ jobs:
             boxc/native/target/release/libboxc_native.a
             boxc/native/target/release/deps
             boxc/native/target/release/.fingerprint
-          key: boxc-native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('boxc/native/Cargo.toml', 'boxc/native/Cargo.lock', 'boxc/native/src/**') }}
+            boxc/native/target/wasm32-unknown-unknown/release/boxc_native.wasm
+          key: boxc-native-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('boxc/native/Cargo.toml', 'boxc/native/Cargo.lock', 'boxc/native/src/**') }}
 
       - name: Install Rust toolchain
         if: steps.boxc-cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
-      - name: Build boxc/native cdylib & staticlib
+      - name: Build boxc/native cdylib, staticlib & wasm32
         if: steps.boxc-cache.outputs.cache-hit != 'true'
-        run: cargo build --release --manifest-path boxc/native/Cargo.toml
-
-      - name: Build bquickjs_shim shared library
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p bquickjs/native/out bquickjs/native/obj
-          CFLAGS="-O3 -fPIC -D_GNU_SOURCE -Ibquickjs/c -Ibquickjs/c/vendor"
-          SOURCES="bquickjs/c/bquickjs_shim.c bquickjs/c/vendor/quickjs.c bquickjs/c/vendor/dtoa.c bquickjs/c/vendor/libregexp.c bquickjs/c/vendor/libunicode.c"
-          for src in $SOURCES; do
-            clang $CFLAGS -c "$src" -o "bquickjs/native/obj/$(basename "$src" .c).o"
-          done
-          if [ "${RUNNER_OS}" = "Linux" ]; then
-            clang -shared -o bquickjs/native/out/libbquickjs_shim.so bquickjs/native/obj/*.o -lm -lpthread
-          else
-            clang -dynamiclib -install_name "@rpath/libbquickjs_shim.dylib" -o bquickjs/native/out/libbquickjs_shim.dylib bquickjs/native/obj/*.o -lm -lpthread
-          fi
+          cargo build --release --manifest-path boxc/native/Cargo.toml
+          cargo build --release --target wasm32-unknown-unknown --manifest-path boxc/native/Cargo.toml
 
-      - name: Check, lint, and test (release)
+      - name: Verify boxc_native.wasm artifact
+        shell: bash
+        run: test -s boxc/native/target/wasm32-unknown-unknown/release/boxc_native.wasm
+
+      - name: Build bquickjs_shim shared library (Tier 1 + Tier 2)
+        shell: bash
+        run: bash ./scripts/build-bquickjs.sh
+
+      - name: Check, lint, and test all packages (release)
         shell: bash
         run: |
           set -euo pipefail
           if [ "${RUNNER_OS}" = "Linux" ]; then
-            export LD_LIBRARY_PATH="${PWD}/boxc/native/target/release:${PWD}/bquickjs/native/out${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+            export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/boxc/native/target/release:${GITHUB_WORKSPACE}/bquickjs/native/out${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
           elif [ "${RUNNER_OS}" = "macOS" ]; then
-            export DYLD_LIBRARY_PATH="${PWD}/boxc/native/target/release:${PWD}/bquickjs/native/out${DYLD_LIBRARY_PATH:+:${DYLD_LIBRARY_PATH}}"
+            export DYLD_LIBRARY_PATH="${GITHUB_WORKSPACE}/boxc/native/target/release:${GITHUB_WORKSPACE}/bquickjs/native/out${DYLD_LIBRARY_PATH:+:${DYLD_LIBRARY_PATH}}"
           fi
           blood --version
-          blood check bjs
-          blood lint bjs
+          blood check
+          lint_out="$(blood lint --json)"
+          echo "${lint_out}"
+          node -e '
+            const data = JSON.parse(process.argv[1]);
+            const count = Number(data.count ?? (Array.isArray(data.findings) ? data.findings.length : 0));
+            const warnings = Number(data.warnings ?? 0);
+            const advice = Number(data.advice ?? 0);
+            if (count !== 0 || warnings !== 0 || advice !== 0) {
+              console.error(`Lint failed: count=${count} warnings=${warnings} advice=${advice}`);
+              process.exit(1);
+            }
+          ' "${lint_out}"
           blood test --release --all-reaching bjs
-          blood check bquickjs
-          blood lint bquickjs
           blood test --release --all-reaching bquickjs
-          blood check boxc
-          blood lint boxc
           blood test --release --all-reaching boxc
+          blood test --release --all-reaching bjs_web
+
+      - name: Test bjs_web browser bridge JS runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          node --test bjs_web/tests/bjs_web_js_test.mjs
 
       - name: Audit zero unsafe in .blood
         shell: bash
         run: |
           set -euo pipefail
-          if grep -rnE '\bunsafe\b' --include='*.blood' bjs bquickjs boxc; then
+          if grep -rnE '\bunsafe\b' --include='*.blood' bjs bquickjs boxc bjs_web; then
             echo "Found forbidden unsafe keyword in .blood file" >&2
             exit 1
           fi
+
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache Blood toolchain (Windows)
+        id: blood-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/blood
+          key: blood-Windows-${{ runner.arch }}-v${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installDir = Join-Path $HOME ".local\blood"
+          if ("${{ steps.blood-cache.outputs.cache-hit }}" -ne "true") {
+            $ver = $env:BLOOD_VERSION
+            $archive = "blood-$ver-windows-x86_64.zip"
+            $base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+            $tmp = Join-Path $env:RUNNER_TEMP ("blood-" + [Guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+            try {
+              $zipPath = Join-Path $tmp $archive
+              $sumsPath = Join-Path $tmp "SHA256SUMS.txt"
+              Invoke-WebRequest -Uri "$base/$archive" -OutFile $zipPath -UseBasicParsing
+              Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile $sumsPath -UseBasicParsing
+              $line = Get-Content $sumsPath | Where-Object { $_ -match ("  " + [Regex]::Escape($archive) + "$") } | Select-Object -First 1
+              if (-not $line) { throw "Missing SHA-256 entry for $archive" }
+              $expected = ($line -split "\s+")[0].ToLowerInvariant()
+              $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $expected) { throw "SHA-256 mismatch for $archive (expected $expected, got $actual)" }
+              New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+              Expand-Archive -Path $zipPath -DestinationPath $installDir -Force
+            } finally {
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
+            }
+          }
+          $binDir = if (Test-Path (Join-Path $installDir "bin\blood.exe")) { Join-Path $installDir "bin" } else { $installDir }
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $clang = (Get-Command clang -ErrorAction SilentlyContinue)?.Source
+          if (-not $clang -and (Test-Path "C:\Program Files\LLVM\bin\clang.exe")) {
+            $clang = "C:\Program Files\LLVM\bin\clang.exe"
+          }
+          if ($clang) {
+            "BLOOD_CC=$clang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Cache boxc_native build (Windows)
+        id: boxc-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            boxc/native/target/release/boxc_native.dll
+            boxc/native/target/release/boxc_native.dll.lib
+            boxc/native/target/release/boxc_native.lib
+            boxc/native/target/release/deps
+            boxc/native/target/release/.fingerprint
+          key: boxc-native-v2-Windows-${{ runner.arch }}-${{ hashFiles('boxc/native/Cargo.toml', 'boxc/native/Cargo.lock', 'boxc/native/src/**') }}
+
+      - name: Install Rust toolchain
+        if: steps.boxc-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build boxc/native cdylib & staticlib (Windows)
+        if: steps.boxc-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: cargo build --release --manifest-path boxc/native/Cargo.toml
+
+      - name: Build bquickjs_shim shared library (Tier 1 + Tier 2)
+        shell: pwsh
+        run: .\scripts\build-bquickjs.ps1
+
+      - name: Check, lint, and test all packages (Windows release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:PATH = "boxc\native\target\release;bquickjs\native\out;$env:PATH"
+          blood --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $lintOut = (blood lint --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host $lintOut
+          $lintData = $lintOut | ConvertFrom-Json
+          $count = if ($null -ne $lintData.count) { [int]$lintData.count } elseif ($null -ne $lintData.findings) { @($lintData.findings).Count } else { 0 }
+          $warnings = if ($null -ne $lintData.warnings) { [int]$lintData.warnings } else { 0 }
+          $advice = if ($null -ne $lintData.advice) { [int]$lintData.advice } else { 0 }
+          if ($count -ne 0 -or $warnings -ne 0 -or $advice -ne 0) {
+            throw "Lint failed: count=$count warnings=$warnings advice=$advice"
+          }
+          foreach ($pkg in @("bjs", "bquickjs", "boxc", "bjs_web")) {
+            blood test --release --all-reaching $pkg
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Test bjs_web browser bridge JS runtime (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          node --version
+          node --test bjs_web/tests/bjs_web_js_test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Audit zero unsafe in .blood (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $hits = Get-ChildItem -Recurse -Path bjs, bquickjs, boxc, bjs_web -Filter "*.blood" |
+            Select-String -Pattern '\bunsafe\b'
+          if ($hits) {
+            $hits | ForEach-Object { Write-Error "$($_.Path):$($_.LineNumber): $($_.Line)" }
+            exit 1
+          }

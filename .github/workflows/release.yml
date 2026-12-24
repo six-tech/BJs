@@ -1,9 +1,9 @@
 name: Release
 
-# Builds and publishes prebuilt SHA-256-verified BJs native C-ABI artifacts:
-#   - boxc_native  (.so / .dylib / .dll+.dll.lib, plus .a staticlib for desktop & iOS)
-#   - bquickjs_shim (.so / .dylib / .dll+.lib, plus .a staticlib for desktop & iOS, + header)
-# Targets: linux-x86_64, macos-arm64, windows-x86_64, ios-arm64, ios-sim-arm64, android-arm64.
+# Builds and publishes prebuilt SHA-256-verified BJs native C-ABI & Wasm artifacts:
+#   - boxc_native  (.so / .dylib / .dll+.dll.lib, plus .a staticlib for desktop & iOS, plus .wasm for wasm32)
+#   - bquickjs_shim (.so / .dylib / .dll+.lib, plus .a staticlib for desktop & iOS, + Tier 1/2 headers)
+# Targets: linux-x86_64, linux-arm64, macos-arm64, windows-x86_64, ios-arm64, ios-sim-arm64, android-arm64, wasm32.
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing Git tag to release (e.g. v0.1.0)"
+        description: "Existing Git tag to release (e.g. v0.1.3)"
         required: true
         type: string
 
@@ -20,7 +20,7 @@ permissions:
   contents: write
 
 env:
-  BLOOD_VERSION: "0.0.19"
+  BLOOD_VERSION: "0.0.22"
 
 jobs:
   meta:
@@ -51,6 +51,10 @@ jobs:
           - target: linux-x86_64
             os: ubuntu-24.04
             rust_target: x86_64-unknown-linux-gnu
+            so_ext: so
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
             so_ext: so
           - target: macos-arm64
             os: macos-15
@@ -84,7 +88,7 @@ jobs:
           cp "boxc/native/target/${{ matrix.rust_target }}/release/libboxc_native.a" stage/boxc/
 
           CFLAGS="-O3 -fPIC -D_GNU_SOURCE -Ibquickjs/c -Ibquickjs/c/vendor"
-          SOURCES="bquickjs/c/bquickjs_shim.c bquickjs/c/vendor/quickjs.c bquickjs/c/vendor/dtoa.c bquickjs/c/vendor/libregexp.c bquickjs/c/vendor/libunicode.c"
+          SOURCES="bquickjs/c/bquickjs_shim.c bquickjs/c/bquickjs_tier2.c bquickjs/c/vendor/quickjs.c bquickjs/c/vendor/dtoa.c bquickjs/c/vendor/libregexp.c bquickjs/c/vendor/libunicode.c"
           mkdir -p obj
           for src in $SOURCES; do
             clang $CFLAGS -c "$src" -o "obj/$(basename "$src" .c).o"
@@ -95,7 +99,7 @@ jobs:
           else
             clang -dynamiclib -install_name "@rpath/libbquickjs_shim.dylib" -o stage/bquickjs/libbquickjs_shim.dylib obj/*.o -lm -lpthread
           fi
-          cp bquickjs/c/bquickjs_shim.h stage/bquickjs/
+          cp bquickjs/c/bquickjs_shim.h bquickjs/c/bquickjs_tier2.h stage/bquickjs/
 
           ARCHIVE="bjs-native-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
           tar -czf "${ARCHIVE}" -C stage boxc bquickjs
@@ -133,6 +137,7 @@ jobs:
           if (-not $clang) { $clang = "C:\Program Files\LLVM\bin\clang.exe" }
           $srcs = @(
             "bquickjs/c/bquickjs_shim.c",
+            "bquickjs/c/bquickjs_tier2.c",
             "bquickjs/c/vendor/quickjs.c",
             "bquickjs/c/vendor/dtoa.c",
             "bquickjs/c/vendor/libregexp.c",
@@ -159,6 +164,7 @@ jobs:
           & $ar rcs stage/bquickjs/bquickjs_shim.lib @staticObjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item bquickjs/c/bquickjs_shim.h stage/bquickjs/
+          Copy-Item bquickjs/c/bquickjs_tier2.h stage/bquickjs/
 
           $archive = "bjs-native-${{ needs.meta.outputs.tag }}-windows-x86_64.zip"
           Compress-Archive -Path stage/boxc, stage/bquickjs -DestinationPath $archive -Force
@@ -205,12 +211,12 @@ jobs:
           SDK_PATH="$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)"
           CC="$(xcrun --sdk ${{ matrix.sdk }} --find clang)"
           CFLAGS="-O3 -arch arm64 -isysroot ${SDK_PATH} ${{ matrix.min_flag }} -D_GNU_SOURCE -Ibquickjs/c -Ibquickjs/c/vendor"
-          SOURCES="bquickjs/c/bquickjs_shim.c bquickjs/c/vendor/quickjs.c bquickjs/c/vendor/dtoa.c bquickjs/c/vendor/libregexp.c bquickjs/c/vendor/libunicode.c"
+          SOURCES="bquickjs/c/bquickjs_shim.c bquickjs/c/bquickjs_tier2.c bquickjs/c/vendor/quickjs.c bquickjs/c/vendor/dtoa.c bquickjs/c/vendor/libregexp.c bquickjs/c/vendor/libunicode.c"
           for src in $SOURCES; do
             "$CC" $CFLAGS -c "$src" -o "obj/$(basename "$src" .c).o"
           done
           ar rcs stage/bquickjs/libbquickjs_shim.a obj/*.o
-          cp bquickjs/c/bquickjs_shim.h stage/bquickjs/
+          cp bquickjs/c/bquickjs_shim.h bquickjs/c/bquickjs_tier2.h stage/bquickjs/
 
           ARCHIVE="bjs-native-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
           tar -czf "${ARCHIVE}" -C stage boxc bquickjs
@@ -256,13 +262,13 @@ jobs:
           cp boxc/native/target/aarch64-linux-android/release/libboxc_native.so stage/boxc/
 
           CFLAGS="-O3 -fPIC -D_GNU_SOURCE -Ibquickjs/c -Ibquickjs/c/vendor"
-          SOURCES="bquickjs/c/bquickjs_shim.c bquickjs/c/vendor/quickjs.c bquickjs/c/vendor/dtoa.c bquickjs/c/vendor/libregexp.c bquickjs/c/vendor/libunicode.c"
+          SOURCES="bquickjs/c/bquickjs_shim.c bquickjs/c/bquickjs_tier2.c bquickjs/c/vendor/quickjs.c bquickjs/c/vendor/dtoa.c bquickjs/c/vendor/libregexp.c bquickjs/c/vendor/libunicode.c"
           for src in $SOURCES; do
             "$CC" $CFLAGS -c "$src" -o "obj/$(basename "$src" .c).o"
           done
           "$CC" -shared -o stage/bquickjs/libbquickjs_shim.so obj/*.o -lm
           "$AR" rcs stage/bquickjs/libbquickjs_shim.a obj/*.o
-          cp bquickjs/c/bquickjs_shim.h stage/bquickjs/
+          cp bquickjs/c/bquickjs_shim.h bquickjs/c/bquickjs_tier2.h stage/bquickjs/
 
           ARCHIVE="bjs-native-${{ needs.meta.outputs.tag }}-android-arm64.tar.gz"
           tar -czf "${ARCHIVE}" -C stage boxc bquickjs
@@ -273,8 +279,38 @@ jobs:
           name: bjs-android-arm64
           path: ${{ env.archive }}
 
+  build-wasm:
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build boxc_native.wasm (wasm32-unknown-unknown)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --target wasm32-unknown-unknown --manifest-path boxc/native/Cargo.toml
+
+          mkdir -p stage/boxc
+          cp boxc/native/target/wasm32-unknown-unknown/release/boxc_native.wasm stage/boxc/
+
+          ARCHIVE="bjs-native-${{ needs.meta.outputs.tag }}-wasm32.tar.gz"
+          tar -czf "${ARCHIVE}" -C stage boxc
+          echo "archive=${ARCHIVE}" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bjs-wasm32
+          path: ${{ env.archive }}
+
   publish:
-    needs: [meta, build-unix, build-windows, build-ios, build-android]
+    needs: [meta, build-unix, build-windows, build-ios, build-android, build-wasm]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v6
@@ -291,18 +327,20 @@ jobs:
           (cd dist && sha256sum bjs-native-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
           cat > dist/release-notes.md <<EOF
-          ## Prebuilt C-ABI native artifacts (\`${TAG}\`)
+          ## Prebuilt C-ABI & Wasm artifacts (\`${TAG}\`)
 
           SHA-256-verified prebuilt binaries for \`boxc_native\` (OXC \`0.153.0\`) and
-          \`bquickjs_shim\` (QuickJS-NG \`v0.18.0\`, zero CMake):
+          \`bquickjs_shim\` (QuickJS-NG \`v0.18.0\` Tier 1 + Tier 2, zero CMake):
 
           | Target | \`boxc_native\` | \`bquickjs_shim\` |
           | --- | --- | --- |
-          | \`linux-x86_64\` | \`.so\`, \`.a\` | \`.so\`, \`.a\`, \`.h\` |
-          | \`macos-arm64\` | \`.dylib\`, \`.a\` | \`.dylib\`, \`.a\`, \`.h\` |
-          | \`windows-x86_64\` | \`.dll\`, \`.dll.lib\`, \`.lib\` | \`.dll\`, \`.dll.lib\`, \`.lib\`, \`.h\` |
-          | \`ios-arm64\` / \`ios-sim-arm64\` | \`.a\` (staticlib) | \`.a\` (staticlib), \`.h\` |
-          | \`android-arm64\` | \`.so\` | \`.so\`, \`.a\`, \`.h\` |
+          | \`linux-x86_64\` | \`.so\`, \`.a\` | \`.so\`, \`.a\`, \`bquickjs_shim.h\`, \`bquickjs_tier2.h\` |
+          | \`linux-arm64\` | \`.so\`, \`.a\` | \`.so\`, \`.a\`, \`bquickjs_shim.h\`, \`bquickjs_tier2.h\` |
+          | \`macos-arm64\` | \`.dylib\`, \`.a\` | \`.dylib\`, \`.a\`, \`bquickjs_shim.h\`, \`bquickjs_tier2.h\` |
+          | \`windows-x86_64\` | \`.dll\`, \`.dll.lib\`, \`.lib\` | \`.dll\`, \`.dll.lib\`, \`.lib\`, \`bquickjs_shim.h\`, \`bquickjs_tier2.h\` |
+          | \`ios-arm64\` / \`ios-sim-arm64\` | \`.a\` (staticlib) | \`.a\` (staticlib), \`bquickjs_shim.h\`, \`bquickjs_tier2.h\` |
+          | \`android-arm64\` | \`.so\` | \`.so\`, \`.a\`, \`bquickjs_shim.h\`, \`bquickjs_tier2.h\` |
+          | \`wasm32\` | \`boxc_native.wasm\` | _(browser uses \`bjs_web\` + \`bjs_web.js\`)_ |
 
           Fetch locally with \`./scripts/fetch-native.sh ${TAG}\` (Linux/macOS) or
           \`.\scripts\fetch-native.ps1 -Tag ${TAG}\` (Windows).
