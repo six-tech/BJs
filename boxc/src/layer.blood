@@ -160,6 +160,27 @@ pub layer TsCompiler.Oxc: bjs.TsCompiler needs { BoxcFfi } {
     }
 
     fn is_valid_identifier(name: str) -> bool {
+        let raw: [u8] = name
+        let n = raw.len()
+        if n == 0u64 {
+            return false
+        }
+        let b0 = raw[0]
+        if b0 < 128u8 {
+            if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_' || b0 == '$') {
+                return false
+            }
+            for i in 1u64..n {
+                let b = raw[i]
+                if b >= 128u8 {
+                    return BoxcFfi.is_valid_identifier(name) != 0
+                }
+                if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$') {
+                    return false
+                }
+            }
+            return true
+        }
         BoxcFfi.is_valid_identifier(name) != 0
     }
 

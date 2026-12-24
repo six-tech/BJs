@@ -40,6 +40,12 @@ priv fn read_result(handle: u64) -> str needs { QuickJsAbi } {
     if need == 0 {
         return ""
     }
+    if need <= 256u64 {
+        let stack_buf: [u8; 256] = [0u8; 256]
+        let copied = QuickJsAbi.result_copy(handle, mut stack_buf)
+        let n = std.num.min(copied, 256u64)
+        return bytes_to_str_lossy(stack_buf[0..n])
+    }
     let buf = zero_bytes(need)
     let copied = QuickJsAbi.result_copy(handle, mut buf.slice_mut(0, need))
     let n = std.num.min(copied, buf.len())
@@ -51,6 +57,12 @@ priv fn read_req_field(handle: u64, field: i32) -> str needs { QuickJsAbi } {
     if need == 0 {
         return ""
     }
+    if need <= 256u64 {
+        let stack_buf: [u8; 256] = [0u8; 256]
+        let copied = QuickJsAbi.req_copy(handle, field, mut stack_buf)
+        let n = std.num.min(copied, 256u64)
+        return bytes_to_str_lossy(stack_buf[0..n])
+    }
     let buf = zero_bytes(need)
     let copied = QuickJsAbi.req_copy(handle, field, mut buf.slice_mut(0, need))
     let n = std.num.min(copied, buf.len())
@@ -61,6 +73,12 @@ priv fn read_diag_field(handle: u64, field: i32) -> Option<str> needs { QuickJsA
     let need = QuickJsAbi.diag_len(handle, field)
     if need == 0 {
         return .None
+    }
+    if need <= 256u64 {
+        let stack_buf: [u8; 256] = [0u8; 256]
+        let copied = QuickJsAbi.diag_copy(handle, field, mut stack_buf)
+        let n = std.num.min(copied, 256u64)
+        return .Some(bytes_to_str_lossy(stack_buf[0..n]))
     }
     let buf = zero_bytes(need)
     let copied = QuickJsAbi.diag_copy(handle, field, mut buf.slice_mut(0, need))
@@ -104,8 +122,8 @@ priv fn pump_eval(
             let exp_name = read_req_field(handle, 1)
             let args_json = read_req_field(handle, 2)
             let next_status: i32 = match dispatch(mod_name, exp_name, args_json) {
-                .Ok(res_json) => QuickJsAbi.eval_resume(handle, 1, std.bytes.of_str(res_json).view_of())
-                .Err(err) => QuickJsAbi.eval_resume(handle, 0, std.bytes.of_str(err.message).view_of())
+                .Ok(res_json) => QuickJsAbi.eval_resume(handle, 1, res_json)
+                .Err(err) => QuickJsAbi.eval_resume(handle, 0, err.message)
             }
             continue(next_status)
         }
@@ -128,7 +146,7 @@ priv fn pack_export_names(exports: [bjs.NativeExportDesc]) -> std.bytes.Bytes {
 /// Zero QuickJS internals or raw pointers escape this package.
 pub layer JsEngine.QuickJs: bjs.JsEngine needs { QuickJsAbi } {
     fn create(cfg: bjs.EngineConfig) -> bjs.EngineHandle fails { bjs.JsDiagnostic } {
-        let err_buf = zero_bytes(512)
+        let err_buf: [u8; 512] = [0u8; 512]
         let err_len: u64 = 0
         let err_kind: i32 = 11
         let harden_i: i32 = if cfg.harden { 1 } else { 0 }
@@ -138,12 +156,12 @@ pub layer JsEngine.QuickJs: bjs.JsEngine needs { QuickJsAbi } {
             cfg.step_budget,
             cfg.max_result_nodes,
             harden_i,
-            mut err_buf.slice_mut(0, 512),
+            mut err_buf,
             mut err_len,
             mut err_kind
         )
         if handle == 0 {
-            fail read_err_buf(err_kind, err_buf.view_of(), err_len)
+            fail read_err_buf(err_kind, err_buf, err_len)
         }
         bjs.EngineHandle.new(handle)
     }
@@ -154,45 +172,42 @@ pub layer JsEngine.QuickJs: bjs.JsEngine needs { QuickJsAbi } {
     }
 
     fn register_module(h: bjs.EngineHandle, specifier: str, source: bjs.ModuleSource) -> () fails { bjs.JsDiagnostic } {
-        let err_buf = zero_bytes(512)
+        let err_buf: [u8; 512] = [0u8; 512]
         let err_len: u64 = 0
         let err_kind: i32 = 7
         let is_ts: i32 = match source.lang {
             .JavaScript => 0
             .TypeScript => 1
         }
-        let spec_bytes = std.bytes.of_str(specifier)
-        let code_bytes = std.bytes.of_str(source.code)
         let rc = QuickJsAbi.register_module(
             h.id(),
-            spec_bytes.view_of(),
-            code_bytes.view_of(),
+            specifier,
+            source.code,
             is_ts,
-            mut err_buf.slice_mut(0, 512),
+            mut err_buf,
             mut err_len,
             mut err_kind
         )
         if rc != 0 {
-            fail read_err_buf(err_kind, err_buf.view_of(), err_len)
+            fail read_err_buf(err_kind, err_buf, err_len)
         }
     }
 
     fn register_native_module(h: bjs.EngineHandle, specifier: str, exports: [bjs.NativeExportDesc]) -> () fails { bjs.JsDiagnostic } {
-        let err_buf = zero_bytes(512)
+        let err_buf: [u8; 512] = [0u8; 512]
         let err_len: u64 = 0
         let err_kind: i32 = 7
-        let spec_bytes = std.bytes.of_str(specifier)
         let packed = pack_export_names(exports)
         let rc = QuickJsAbi.register_native_module(
             h.id(),
-            spec_bytes.view_of(),
+            specifier,
             packed.view_of(),
-            mut err_buf.slice_mut(0, 512),
+            mut err_buf,
             mut err_len,
             mut err_kind
         )
         if rc != 0 {
-            fail read_err_buf(err_kind, err_buf.view_of(), err_len)
+            fail read_err_buf(err_kind, err_buf, err_len)
         }
     }
 
@@ -201,8 +216,7 @@ pub layer JsEngine.QuickJs: bjs.JsEngine needs { QuickJsAbi } {
         entry: str,
         dispatch: (str, str, str) -> Result<str, bjs.HostError>
     ) -> str fails { bjs.JsDiagnostic } {
-        let entry_bytes = std.bytes.of_str(entry)
-        let status = QuickJsAbi.eval_module_begin(h.id(), entry_bytes.view_of())
+        let status = QuickJsAbi.eval_module_begin(h.id(), entry)
         pump_eval(h.id(), status, dispatch)?
     }
 
@@ -213,14 +227,11 @@ pub layer JsEngine.QuickJs: bjs.JsEngine needs { QuickJsAbi } {
         args_json: str,
         dispatch: (str, str, str) -> Result<str, bjs.HostError>
     ) -> str fails { bjs.JsDiagnostic } {
-        let spec_bytes = std.bytes.of_str(wrapper_spec)
-        let src_bytes = std.bytes.of_str(wrapper_src)
-        let args_bytes = std.bytes.of_str(args_json)
         let status = QuickJsAbi.eval_expr_begin(
             h.id(),
-            spec_bytes.view_of(),
-            src_bytes.view_of(),
-            args_bytes.view_of()
+            wrapper_spec,
+            wrapper_src,
+            args_json
         )
         pump_eval(h.id(), status, dispatch)?
     }
