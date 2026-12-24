@@ -8,22 +8,7 @@ Package {
         Dep { name: "bjs" }
     ]
     ffi: Ffi {
-        symbols: [
-            "bqs_create",
-            "bqs_destroy",
-            "bqs_register_module",
-            "bqs_register_native_module",
-            "bqs_eval_module_begin",
-            "bqs_eval_expr_begin",
-            "bqs_eval_resume",
-            "bqs_result_len",
-            "bqs_result_copy",
-            "bqs_req_len",
-            "bqs_req_copy",
-            "bqs_diag_meta",
-            "bqs_diag_len",
-            "bqs_diag_copy",
-        ]
+        symbols: ["bqs_*"]
         windows: Link {
             lib_dirs: ["native/out"]
             libs: ["bquickjs_shim.dll"]
@@ -31,12 +16,12 @@ Package {
         linux: Link {
             lib_dirs: ["native/out"]
             libs: ["bquickjs_shim"]
-            ld_flags: [r"-Wl,-rpath,$ORIGIN", "-Wl,-rpath,native/out"]
+            ld_flags: ["-Wl,-rpath,native/out"]
         }
         macos: Link {
             lib_dirs: ["native/out"]
             libs: ["bquickjs_shim"]
-            ld_flags: ["-Wl,-rpath,@loader_path", "-Wl,-rpath,native/out"]
+            ld_flags: ["-Wl,-rpath,native/out"]
         }
     }
 }

@@ -7,6 +7,8 @@ priv fn lang_tag(lang: bjs.SourceLang) -> u32 {
     match lang {
         .JavaScript => 0
         .TypeScript => 1
+        .Jsx => 2
+        .Tsx => 3
     }
 }
 

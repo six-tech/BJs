@@ -177,7 +177,7 @@ pub layer JsEngine.QuickJs: bjs.JsEngine needs { QuickJsAbi } {
         let err_kind: i32 = 7
         let is_ts: i32 = match source.lang {
             .JavaScript => 0
-            .TypeScript => 1
+            .TypeScript | .Jsx | .Tsx => 1
         }
         let rc = QuickJsAbi.register_module(
             h.id(),

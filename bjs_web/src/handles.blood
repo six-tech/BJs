@@ -1,0 +1,4 @@
+namespace bjs_web
+
+/// Bitmask for the low 20-bit slot index in packed browser JS value handles.
+pub const HANDLE_INDEX_MASK: u32 = 0x000F_FFFF

@@ -1,0 +1,10 @@
+/// Browser native JS engine bridge implementing bjs.JsAppHost for wasm32.
+Package {
+    name: "bjs_web"
+    version: "0.1.3"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bjs" }
+    ]
+}

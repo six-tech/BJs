@@ -1,0 +1,84 @@
+namespace bjs
+
+/// Options controlling TsAnalyzer.parse_ast_json projection output.
+pub struct AstQueryOptions {
+    pub include_jsx_tree: bool = true
+    pub include_meta: bool = true
+    pub include_occupied_bindings: bool = true
+    pub filename: Option<str> = .None
+}
+
+/// Options controlling TsAnalyzer.scan_imports_full import discovery.
+pub struct ImportScanOptions {
+    pub allow_dynamic_import: bool = false
+    pub freeze_specifier: Option<str> = .None
+}
+
+/// Category of an import or re-export declaration discovered in source code.
+@derive(Copy, Eq)
+pub enum ImportKind {
+    StaticImport
+    ExportFrom
+    ExportAll
+    DynamicImport
+}
+
+/// Binding shape of an individual imported or re-exported specifier.
+@derive(Copy, Eq)
+pub enum ImportSpecifierKind {
+    Named
+    Default
+    Namespace
+}
+
+/// One binding inside a static import or re-export declaration.
+@derive(Eq)
+pub struct ImportSpecifier {
+    pub kind: ImportSpecifierKind
+    pub imported: str
+    pub local: str
+    pub is_type: bool = false
+}
+
+/// One static import, re-export, or dynamic import entry returned by scan_imports_full.
+@derive(Eq)
+pub struct ImportEntry {
+    pub kind: ImportKind
+    pub specifier: Option<str> = .None
+    pub is_type_only: bool = false
+    pub is_side_effect: bool = false
+    pub is_dynamic_expr: bool = false
+    pub specifiers: Vec<ImportSpecifier> = []
+    pub span_start: u32 = 0
+    pub span_end: u32 = 0
+}
+
+/// Complete import and re-export inventory returned by TsAnalyzer.scan_imports_full.
+@derive(Eq)
+pub struct ImportScanResult {
+    pub entries: Vec<ImportEntry> = []
+    pub has_dynamic_import: bool = false
+}
+
+/// Options controlling space-preserving TypeScript span stripping.
+pub struct StripSpanOptions {
+    pub wrap_async_iife: bool = false
+    pub filename: Option<str> = .None
+}
+
+/// Resolved original authored position from a V3 sourcemap lookup (0-based line and column).
+@derive(Eq)
+pub struct OriginalPosition {
+    pub source: str
+    pub line: u32
+    pub column: u32
+    pub name: Option<str> = .None
+}
+
+/// Additive pure Blood static AST, import, span-stripping, and sourcemap analyzer service.
+pub service TsAnalyzer {
+    fn parse_ast_json(source: str, lang: SourceLang, options: AstQueryOptions) -> str fails { JsDiagnostic }
+    fn scan_imports_full(source: str, lang: SourceLang, options: ImportScanOptions) -> ImportScanResult fails { JsDiagnostic }
+    fn strip_types_preserve_spans(source: str, lang: SourceLang, options: StripSpanOptions) -> str fails { JsDiagnostic }
+    fn lookup_sourcemap(map_json: str, gen_line: u32, gen_col: u32) -> Option<OriginalPosition> fails { JsDiagnostic }
+}
