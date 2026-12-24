@@ -1,7 +1,7 @@
 /// OXC 0.153.0 Rust cdylib backend implementing bjs.TsCompiler.
 Package {
     name: "boxc"
-    version: "0.1.2"
+    version: "0.1.3"
     caps: []
     test_caps: []
     ffi: Ffi {
