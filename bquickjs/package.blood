@@ -24,34 +24,19 @@ Package {
             "bqs_diag_len",
             "bqs_diag_copy",
         ]
-        common: Link {
-            c_sources: [
-                "c/bquickjs_shim.c",
-                "c/vendor/quickjs.c",
-                "c/vendor/dtoa.c",
-                "c/vendor/libregexp.c",
-                "c/vendor/libunicode.c",
-            ]
-            include_dirs: [
-                "c",
-                "c/vendor",
-            ]
-            c_flags: [
-                "-O3",
-                "-D_GNU_SOURCE",
-            ]
-        }
         windows: Link {
-            c_flags: [
-                "-DWIN32_LEAN_AND_MEAN",
-                "-D_CRT_SECURE_NO_WARNINGS",
-            ]
+            lib_dirs: ["native/out"]
+            libs: ["bquickjs_shim.dll"]
         }
         linux: Link {
-            libs: ["m", "pthread"]
+            lib_dirs: ["native/out"]
+            libs: ["bquickjs_shim"]
+            ld_flags: [r"-Wl,-rpath,$ORIGIN", "-Wl,-rpath,native/out"]
         }
         macos: Link {
-            libs: ["m", "pthread"]
+            lib_dirs: ["native/out"]
+            libs: ["bquickjs_shim"]
+            ld_flags: ["-Wl,-rpath,@loader_path", "-Wl,-rpath,native/out"]
         }
     }
 }

@@ -88,14 +88,30 @@ jobs:
         if: steps.boxc-cache.outputs.cache-hit != 'true'
         run: cargo build --release --manifest-path boxc/native/Cargo.toml
 
+      - name: Build bquickjs_shim shared library
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bquickjs/native/out bquickjs/native/obj
+          CFLAGS="-O3 -fPIC -D_GNU_SOURCE -Ibquickjs/c -Ibquickjs/c/vendor"
+          SOURCES="bquickjs/c/bquickjs_shim.c bquickjs/c/vendor/quickjs.c bquickjs/c/vendor/dtoa.c bquickjs/c/vendor/libregexp.c bquickjs/c/vendor/libunicode.c"
+          for src in $SOURCES; do
+            clang $CFLAGS -c "$src" -o "bquickjs/native/obj/$(basename "$src" .c).o"
+          done
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            clang -shared -o bquickjs/native/out/libbquickjs_shim.so bquickjs/native/obj/*.o -lm -lpthread
+          else
+            clang -dynamiclib -install_name "@rpath/libbquickjs_shim.dylib" -o bquickjs/native/out/libbquickjs_shim.dylib bquickjs/native/obj/*.o -lm -lpthread
+          fi
+
       - name: Check, lint, and test (release)
         shell: bash
         run: |
           set -euo pipefail
           if [ "${RUNNER_OS}" = "Linux" ]; then
-            export LD_LIBRARY_PATH="${PWD}/boxc/native/target/release${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+            export LD_LIBRARY_PATH="${PWD}/boxc/native/target/release:${PWD}/bquickjs/native/out${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
           elif [ "${RUNNER_OS}" = "macOS" ]; then
-            export DYLD_LIBRARY_PATH="${PWD}/boxc/native/target/release${DYLD_LIBRARY_PATH:+:${DYLD_LIBRARY_PATH}}"
+            export DYLD_LIBRARY_PATH="${PWD}/boxc/native/target/release:${PWD}/bquickjs/native/out${DYLD_LIBRARY_PATH:+:${DYLD_LIBRARY_PATH}}"
           fi
           blood --version
           blood check bjs
