@@ -1,7 +1,7 @@
 /// QuickJS-NG C23 FFI backend implementing bjs.JsEngine.
 Package {
     name: "bquickjs"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: []
     test_caps: []
     deps: [
@@ -11,7 +11,7 @@ Package {
         symbols: ["bqs_*"]
         windows: Link {
             lib_dirs: ["native/out"]
-            libs: ["bquickjs_shim.dll"]
+            libs: ["bquickjs_shim"]
         }
         linux: Link {
             lib_dirs: ["native/out"]

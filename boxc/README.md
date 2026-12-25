@@ -51,17 +51,16 @@ cargo build --release --target wasm32-unknown-unknown --manifest-path boxc/nativ
 `boxc/native/target/` is ignored by git and must not be committed. Or fetch prebuilt SHA-256-verified
 binaries via `./scripts/fetch-native.sh` (Linux/macOS) or `.\scripts\fetch-native.ps1` (Windows).
 
-## Windows Runtime `PATH` Note
+## Windows Static Library Linking
 
-Blood `0.0.22` links `boxc_native.dll.lib` via `Ffi.windows.Link.lib_dirs`, but does not
-automatically add `lib_dirs` to `PATH` when launching test binaries (without it, Windows exits `53`
-/ `STATUS_DLL_NOT_FOUND`). On Windows PowerShell, prepend the relative directories for the duration
-of the command (from `BJs/`):
+On Windows, `boxc/package.blood` links the static `boxc_native.lib` archive together with the
+required Windows import libraries (`ntdll`, `userenv`, `ws2_32`, `bcrypt`) via `Ffi.windows.Link`
+(`lib_dirs: ["native/target/release"]`, plus `%LIB%` when installed in a shared native folder).
+No runtime `.dll` directory needs to be added to `PATH`, so `blood test --release --all-reaching boxc`
+works directly — including under Blood's scrubbed `Pure`-cohort test environment:
 
 ```powershell
-$old=$env:PATH; $env:PATH="boxc\native\target\release;bquickjs\native\out;$env:PATH"
 blood test --release --all-reaching boxc
-$env:PATH=$old
 ```
 
 ## Coordinate & Identifier Conventions

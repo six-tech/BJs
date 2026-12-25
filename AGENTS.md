@@ -39,7 +39,7 @@ Reusable, swappable JS/TS engine and compiler workspace for Blood `0.0.22+`.
 - `bquickjs/` — Prebuilt `bquickjs_shim` (built via `./scripts/build-bquickjs.sh` or `.\scripts\build-bquickjs.ps1`), implementing Tier 1 `QuickJs` + pure-C23 Tier 2 `QuickJsApp` (JIT OFF, 0% LLRT).
 - `boxc/` — Prebuilt Rust `cdylib`/`staticlib`/`wasm32` wrapping pinned `oxc = 0.153.0`, exporting `pub bundle Oxc = { BoxcFfi, TsCompiler.Oxc, TsAnalyzer.Oxc }` (JSX/TSX, V3 sourcemaps, AST JSON `*.meta.tsx`, minifier, `wasm32` `boxc_native.wasm`).
 - `bjs_web/` — Browser host (`pub bundle BrowserHost` over `@target(os: "wasm") WebJsAbi`, 20-bit/12-bit generation-checked `HandleTable`, `bjs_web/js/bjs_web.js`).
-- **Local build & CI:** Rebuild local `bquickjs_shim` with `./scripts/build-bquickjs.sh` or `.\scripts\build-bquickjs.ps1`; on Windows prepend `boxc\native\target\release;bquickjs\native\out` to `PATH` before `blood test`; CI runs Linux, macOS, and Windows (`verify-windows`) plus `wasm32` `boxc_native.wasm` and `node --test bjs_web/tests/bjs_web_js_test.mjs`.
+- **Local build & CI:** Rebuild local `bquickjs_shim` with `./scripts/build-bquickjs.sh` or `.\scripts\build-bquickjs.ps1`; on Windows, `bquickjs` and `boxc` link static `.lib` archives (`bquickjs_shim.lib` compiled with `-fms-runtime-lib=dll` and `boxc_native.lib` + `ntdll`/`userenv`/`ws2_32`/`bcrypt`) with zero runtime `.dll` `PATH` dependency; CI runs Linux, macOS, and Windows (`verify-windows`) plus `wasm32` `boxc_native.wasm` and `node --test bjs_web/tests/bjs_web_js_test.mjs`.
 
 ## Releases (BloodyRelease)
 

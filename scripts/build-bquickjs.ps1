@@ -61,7 +61,7 @@ try {
         foreach ($Src in $Sources) {
             $Base = [IO.Path]::GetFileNameWithoutExtension($Src)
             $Obj = "$ObjDir/$Base.static.obj"
-            & $Clang -O3 -DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS -Ibquickjs/c -Ibquickjs/c/vendor -c $Src -o $Obj
+            & $Clang -O3 -fms-runtime-lib=dll -DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS -Ibquickjs/c -Ibquickjs/c/vendor -c $Src -o $Obj
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $StaticObjs += $Obj
         }

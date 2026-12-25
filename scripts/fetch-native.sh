@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Download & SHA-256-verify prebuilt BJs native libraries (boxc_native + bquickjs_shim + Tier 1/2 headers)
 # from GitHub Releases into boxc/native/target/release/ and bquickjs/native/out/.
-# Usage: ./scripts/fetch-native.sh [TAG]   (default: v0.1.3)
+# Usage: ./scripts/fetch-native.sh [TAG]   (default: v0.2.1)
 set -euo pipefail
 
-TAG="${1:-${BJS_NATIVE_TAG:-v0.1.3}}"
+TAG="${1:-${BJS_NATIVE_TAG:-v0.2.1}}"
 REPO="${BJS_REPO:-six-tech/BJs}"
 cd "$(dirname "$0")/.."
 

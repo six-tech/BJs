@@ -1,14 +1,14 @@
 /// OXC 0.153.0 Rust cdylib backend implementing bjs.TsCompiler.
 Package {
     name: "boxc"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: []
     test_caps: []
     ffi: Ffi {
         symbols: ["boxc_*"]
         windows: Link {
             lib_dirs: ["native/target/release"]
-            libs: ["boxc_native.dll"]
+            libs: ["boxc_native", "ntdll", "userenv", "ws2_32", "bcrypt"]
         }
         linux: Link {
             lib_dirs: ["native/target/release"]

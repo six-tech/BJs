@@ -225,7 +225,6 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $env:PATH = "boxc\native\target\release;bquickjs\native\out;$env:PATH"
           blood --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood check

@@ -4,7 +4,7 @@
 /// omitted here because native linkers (`lld-link` / `ld64`) reject `--allow-undefined`.
 Package {
     name: "bjs_web"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: []
     test_caps: []
     deps: [
