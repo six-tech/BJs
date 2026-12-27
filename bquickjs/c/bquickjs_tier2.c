@@ -4499,6 +4499,51 @@ static bool bqs_app_looks_like_module(const char *src, size_t len) {
     return false;
 }
 
+static int bqs_app_compile_stub_init(JSContext *ctx, JSModuleDef *m) {
+    (void)ctx;
+    (void)m;
+    return 0;
+}
+
+static JSModuleDef *bqs_app_compile_stub_loader(
+    JSContext *ctx,
+    const char *module_name,
+    void *opaque) {
+    (void)opaque;
+    return JS_NewCModule(ctx, module_name, bqs_app_compile_stub_init);
+}
+
+static int32_t bqs_app_compile_exception_kind(JSContext *ctx, JSValueConst exc) {
+    if (!JS_IsError(exc)) {
+        return BQS_DIAG_RUNTIME_THROW;
+    }
+    JSValue name_v = JS_GetPropertyStr(ctx, exc, "name");
+    if (JS_IsException(name_v)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return BQS_DIAG_RUNTIME_THROW;
+    }
+    const char *name = JS_IsString(name_v) ? JS_ToCString(ctx, name_v) : NULL;
+    int32_t kind = BQS_DIAG_RUNTIME_THROW;
+    if (name && strcmp(name, "SyntaxError") == 0) {
+        JSValue msg_v = JS_GetPropertyStr(ctx, exc, "message");
+        if (JS_IsException(msg_v)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            msg_v = JS_UNDEFINED;
+        }
+        const char *msg = JS_IsString(msg_v) ? JS_ToCString(ctx, msg_v) : NULL;
+        if (msg && strstr(msg, "stack overflow") != NULL) {
+            kind = BQS_DIAG_STACK_OVERFLOW;
+        } else {
+            kind = BQS_DIAG_SYNTAX;
+        }
+        if (msg) JS_FreeCString(ctx, msg);
+        JS_FreeValue(ctx, msg_v);
+    }
+    if (name) JS_FreeCString(ctx, name);
+    JS_FreeValue(ctx, name_v);
+    return kind;
+}
+
 BQS_EXPORT int32_t bqs_app_compile_bytecode(
     const uint8_t *source,
     size_t source_len,
@@ -4540,6 +4585,10 @@ BQS_EXPORT int32_t bqs_app_compile_bytecode(
                           err_buf, err_cap, out_err_len, out_err_kind);
         return BQS_APP_STATUS_ERR;
     }
+    /* Resolve static ES imports to empty placeholders while compiling bytecode;
+       JS_WriteModule serializes only module names and import/export metadata,
+       and runtime JS_ResolveModule links real modules via bqs_app_module_loader. */
+    JS_SetModuleLoaderFunc(rt, NULL, bqs_app_compile_stub_loader, NULL);
     JSContext *ctx = JS_NewContext(rt);
     if (!ctx) {
         JS_FreeRuntime(rt);
@@ -4555,8 +4604,9 @@ BQS_EXPORT int32_t bqs_app_compile_bytecode(
     JSValue val = JS_Eval(ctx, src_copy, source_len, fn_copy[0] ? fn_copy : "<bytecode>", eval_flags);
     if (JS_IsException(val)) {
         JSValue exc = JS_GetException(ctx);
+        int32_t err_kind = bqs_app_compile_exception_kind(ctx, exc);
         const char *emsg = JS_ToCString(ctx, exc);
-        bqs_app_write_err(emsg ? emsg : "bytecode compilation failed", BQS_DIAG_SYNTAX,
+        bqs_app_write_err(emsg ? emsg : "bytecode compilation failed", err_kind,
                           err_buf, err_cap, out_err_len, out_err_kind);
         if (emsg) JS_FreeCString(ctx, emsg);
         JS_FreeValue(ctx, exc);

@@ -758,3 +758,75 @@ test "tier2 shareable stop handle terminates infinite loop from fork" {
         assert elapsed_ns < 3_000_000_000u64
     }
 }
+
+test "tier2 compile_bytecode supports static ES imports across all strip modes" {
+    provide { bquickjs.QuickJsApp } {
+        let vm = bjs.JsAppHost.create_app(bjs.AppVmConfig {})?
+        defer bjs.JsAppHost.destroy_app(move vm)
+
+        let src = "import { element as _el } from 'tinto:rt';\nimport { insert as _ins } from 'tinto:rt';\nimport { delta } from './other.js';\nexport const result = _ins(_el('text'), delta);\n"
+
+        // All 3 strip modes compile cleanly without requiring runtime module definitions.
+        let bc_nothing = bjs.JsAppHost.compile_bytecode(src, "bundle.js", .Nothing)?
+        let bc_source = bjs.JsAppHost.compile_bytecode(src, "bundle.js", .Source)?
+        let bc_all = bjs.JsAppHost.compile_bytecode(src, "bundle.js", .All)?
+        assert bc_nothing.len() > 0u64
+        assert bc_source.len() > 0u64
+        assert bc_all.len() > 0u64
+
+        // Real syntax errors still report .Syntax.
+        let syn_err = try {
+            let _ = bjs.JsAppHost.compile_bytecode("import { from 'bad';", "bad.js", .All)?
+            bjs.JsDiagnostic.new(.HostError, "unreachable")
+        } catch {
+            e => e
+        }
+        assert syn_err.kind == .Syntax
+
+        // Subdirectory relative import compiles cleanly and resolves against ModuleResolve.
+        let sub_src = "import { factor } from './math.js';\nexport const scaled = factor * 6;\n"
+        let sub_bc = bjs.JsAppHost.compile_bytecode(sub_src, "chunks/entry.js", .All)?
+
+        let saw_rt = false
+        let saw_other = false
+        let ns = bjs.JsAppHost.eval_bytecode(vm, bc_all.view_of()) { req =>
+            if req.kind == .ModuleResolve {
+                if req.name == "tinto:rt" {
+                    saw_rt = true
+                    let s = bjs.JsAppHost.new_str(vm, "export const element = (t) => t + ':'; export const insert = (a, b) => a + b;") catch {
+                        d => return .Throw(d)
+                    }
+                    return .Value(s)
+                }
+                if req.name == "other.js" {
+                    saw_other = true
+                    let s = bjs.JsAppHost.new_str(vm, "export const delta = 42;") catch {
+                        d => return .Throw(d)
+                    }
+                    return .Value(s)
+                }
+            }
+            app_no_dispatch(req)
+        }?
+        assert saw_rt
+        assert saw_other
+        let val = bjs.JsAppHost.get_prop(vm, ns, "result")?
+        assert bjs.JsAppHost.as_str(vm, val)? is .Some("text:42")
+        bjs.JsAppHost.free_val(vm, val)
+        bjs.JsAppHost.free_val(vm, ns)
+
+        let sub_ns = bjs.JsAppHost.eval_bytecode(vm, sub_bc.view_of()) { req =>
+            if req.kind == .ModuleResolve && req.name == "chunks/math.js" {
+                let s = bjs.JsAppHost.new_str(vm, "export const factor = 7;") catch {
+                    d => return .Throw(d)
+                }
+                return .Value(s)
+            }
+            app_no_dispatch(req)
+        }?
+        let scaled = bjs.JsAppHost.get_prop(vm, sub_ns, "scaled")?
+        assert bjs.JsAppHost.as_i32(vm, scaled) is .Some(42)
+        bjs.JsAppHost.free_val(vm, scaled)
+        bjs.JsAppHost.free_val(vm, sub_ns)
+    }
+}
