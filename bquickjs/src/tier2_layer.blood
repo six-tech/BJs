@@ -748,5 +748,10 @@ pub layer JsAppHost.QuickJs: bjs.JsAppHost needs { QuickJsTier2Abi } {
     }
 }
 
+/// Signals cooperative cancellation on a Tier 2 QuickJS-NG VM handle from any worker thread.
+pub fn stop_app_handle(handle: u64) -> () needs { QuickJsStopAbi } {
+    QuickJsStopAbi.stop(handle)
+}
+
 /// Convenience bundle wiring Tier 1/2 QuickJS ABIs and JsAppHost.QuickJs together.
-pub bundle QuickJsApp = { QuickJsAbi, QuickJsTier2Abi, JsAppHost.QuickJs }
+pub bundle QuickJsApp = { QuickJsAbi, QuickJsTier2Abi, QuickJsStopAbi, JsAppHost.QuickJs }

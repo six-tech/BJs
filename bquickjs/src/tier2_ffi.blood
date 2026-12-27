@@ -197,3 +197,10 @@ pub extern service QuickJsTier2Abi {
     fn diag_len(handle: u64, field: i32) -> u64 = "bqs_app_diag_len"
     fn diag_copy(handle: u64, field: i32, mut dst: [u8]) -> u64 = "bqs_app_diag_copy"
 }
+
+/// Shareable C-ABI seam for cooperatively stopping a running Tier 2 QuickJS-NG VM.
+/// Safe to invoke concurrently from worker tasks: `bqs_app_stop` validates the generational
+/// handle and writes `stop_requested` atomically while holding the slot-table lock.
+pub shareable extern service QuickJsStopAbi {
+    fn stop(handle: u64) -> () = "bqs_app_stop"
+}

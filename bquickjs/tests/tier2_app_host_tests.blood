@@ -694,3 +694,67 @@ test "tier2 repeated create and destroy teardown stress" {
         }
     }
 }
+
+test "tier2 shareable stop handle terminates infinite loop from fork" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, bquickjs.QuickJsApp } {
+        let vm = bjs.JsAppHost.create_app(bjs.AppVmConfig {
+            call_budget_ms: 10_000
+        })?
+        defer bjs.JsAppHost.destroy_app(move vm)
+
+        let _cls = bjs.JsAppHost.register_class(vm, bjs.NativeClassDesc {
+            name: "Signal"
+            install_global: true
+            members: [
+                bjs.NativeMemberDesc {
+                    name: "ready"
+                    kind: .StaticMethod
+                    member_id: 1
+                    arity: 0
+                }
+            ]
+        })?
+
+        let handle_id = vm.id()
+        let ready = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release(move ready)
+
+        let started = std.sys.Clock.now()
+        let stopped_err = ready.with_receiver { rx =>
+            scope {
+                let stopper = fork {
+                    let rx_local = rx.share()
+                    let _ = rx_local.recv() catch { std.sync.ChannelClosed { .. } => false }
+                    std.sync.Receiver.release(move rx_local)
+                    bquickjs.stop_app_handle(handle_id)
+                }
+                let err = try {
+                    let v = bjs.JsAppHost.eval_script(
+                        vm,
+                        "cancel_loop.js",
+                        "Signal.ready(); let n = 0; while (true) { n++; }"
+                    ) { req =>
+                        if req.member_id == 1u32 {
+                            let _ = ready.try_send(true)
+                            .Value(bjs.JsAppHost.new_undefined(vm))
+                        } else {
+                            app_no_dispatch(req)
+                        }
+                    }?
+                    bjs.JsAppHost.free_val(vm, v)
+                    assert false
+                    bjs.JsDiagnostic.new(.HostError, "unreachable")
+                } catch {
+                    e => e
+                }
+                ready.close()
+                stopper.join_ok()
+                err
+            }
+        }
+        let elapsed_ns = std.sys.Clock.now() - started
+        assert stopped_err.kind == .FuelExhausted
+        assert stopped_err.message == "VM execution stopped"
+        assert elapsed_ns < 3_000_000_000u64
+    }
+}

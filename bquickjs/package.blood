@@ -1,9 +1,9 @@
 /// QuickJS-NG C23 FFI backend implementing bjs.JsEngine.
 Package {
     name: "bquickjs"
-    version: "0.2.1"
+    version: "0.2.2"
     caps: []
-    test_caps: []
+    test_caps: [.Clock, .Scheduler]
     deps: [
         Dep { name: "bjs" }
     ]

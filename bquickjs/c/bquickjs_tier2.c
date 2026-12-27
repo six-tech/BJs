@@ -4017,10 +4017,20 @@ BQS_EXPORT void bqs_app_destroy(uint64_t handle) {
 }
 
 BQS_EXPORT void bqs_app_stop(uint64_t handle) {
-    BqsAppVm *vm = bqs_app_slot_get(handle);
-    if (vm) {
-        atomic_store_explicit(&vm->stop_requested, 1, memory_order_release);
+    if (handle == 0) {
+        return;
     }
+    size_t slot_1 = (size_t)(handle & 0xFFFFFFULL);
+    uint64_t gen = handle >> 24;
+    if (slot_1 == 0) {
+        return;
+    }
+    size_t idx = slot_1 - 1;
+    bqs_app_lock();
+    if (idx < g_app_slots_cap && g_app_slots[idx].vm && g_app_slots[idx].gen == gen) {
+        atomic_store_explicit(&g_app_slots[idx].vm->stop_requested, 1, memory_order_release);
+    }
+    bqs_app_unlock();
 }
 
 BQS_EXPORT int32_t bqs_app_is_oom(uint64_t handle) {
