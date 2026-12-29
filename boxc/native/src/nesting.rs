@@ -18,6 +18,8 @@ pub(crate) const MAX_UNITS: u32 = 600;
 const LEVEL_UNITS: u32 = 3;
 /// The units of a token that adds a node above its operands.
 const TOKEN_UNITS: u32 = 2;
+/// The units of a flat binary operator in an expression chain.
+const BINARY_UNITS: u32 = 1;
 /// The units of `function`, `class` and `=>`, whose bodies oxc's walks
 /// enter with large frames.
 const FUNCTION_UNITS: u32 = 5;
@@ -76,6 +78,8 @@ enum Prev {
     Start,
     Operand,
     Close,
+    BlockClose,
+    Of,
     HeadClose,
     Dot,
 }
@@ -257,10 +261,10 @@ fn advance(source: &str, mut reading: Reading, is_jsx: bool) -> Result<Advance, 
     let first = rest.chars().next().expect("not at the end");
 
     if is_jsx && first == '<' {
-        let after_block =
-            reading.prev == Prev::Close && source[..start].trim_end().ends_with('}');
+        let after_block = reading.prev == Prev::BlockClose;
         let can_start_jsx = matches!(reading.prev, Prev::Start | Prev::HeadClose)
-            || (reading.prev == Prev::Close && (reading.newline || after_block));
+            || (reading.prev == Prev::Close && reading.newline)
+            || after_block;
         if can_start_jsx {
             if rest.starts_with("<>") {
                 reading.level().chain += TOKEN_UNITS;
@@ -293,8 +297,10 @@ fn advance(source: &str, mut reading: Reading, is_jsx: bool) -> Result<Advance, 
 
     let token = if first == '/' {
         match reading.prev {
-            Prev::Operand => Token::Punct(if rest.starts_with("/=") { "/=" } else { "/" }),
-            Prev::Close => {
+            Prev::Operand | Prev::Close => {
+                Token::Punct(if rest.starts_with("/=") { "/=" } else { "/" })
+            }
+            Prev::BlockClose | Prev::Of => {
                 let mut division = reading.clone();
                 let mut successors = Vec::new();
                 let operator = if rest.starts_with("/=") { "/=" } else { "/" };
@@ -676,9 +682,10 @@ fn apply(
         Token::Literal(_) => true,
         _ => false,
     };
-    let after_block = reading.prev == Prev::Close && source[..start].trim_end().ends_with('}');
+    let after_block = reading.prev == Prev::BlockClose;
     if starts_statement
-        && ((reading.newline && matches!(reading.prev, Prev::Operand | Prev::Close)) || after_block)
+        && ((reading.newline && matches!(reading.prev, Prev::Operand | Prev::Close | Prev::Of))
+            || after_block)
     {
         let level = reading.level();
         level.end_expression();
@@ -731,8 +738,8 @@ fn apply(
                         Prev::Start
                     }
                     "of" => {
-                        level.chain += TOKEN_UNITS;
-                        Prev::Close
+                        level.chain += BINARY_UNITS;
+                        Prev::Of
                     }
                     _ => Prev::Operand,
                 };
@@ -746,11 +753,13 @@ fn apply(
         }
         Token::Punct(punct) => {
             let end = start + punct.len();
-            let prefix = matches!(reading.prev, Prev::Start | Prev::HeadClose);
+            let prefix = matches!(reading.prev, Prev::Start | Prev::HeadClose | Prev::Of);
             let level = reading.level();
             let prev = match punct {
                 "(" | "[" | "{" => {
-                    level.chain += TOKEN_UNITS;
+                    if !prefix {
+                        level.chain += TOKEN_UNITS;
+                    }
                     let open = match punct {
                         "(" => Open::Paren,
                         "[" => Open::Bracket,
@@ -776,7 +785,7 @@ fn apply(
                             ) {
                                 reading.level().ended = true;
                             }
-                            Prev::Close
+                            Prev::BlockClose
                         }
                         ("}", Open::Template) => {
                             let next = template(source, reading, end);
@@ -799,13 +808,22 @@ fn apply(
                     Prev::Dot
                 }
                 "<" => {
-                    level.chain += TOKEN_UNITS;
+                    level.chain += BINARY_UNITS;
                     level.angles += 1;
                     Prev::Start
                 }
                 ">" | ">>" | ">>>" => {
-                    level.chain += TOKEN_UNITS;
+                    level.chain += BINARY_UNITS;
                     level.angles = level.angles.saturating_sub(punct.len() as u32);
+                    Prev::Start
+                }
+                "&&" | "||" | "??" | "===" | "!==" | "==" | "!=" | "<=" | ">=" => {
+                    level.chain += BINARY_UNITS;
+                    level.angles = 0;
+                    Prev::Start
+                }
+                "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "**" | "<<" => {
+                    level.chain += BINARY_UNITS;
                     Prev::Start
                 }
                 "++" | "--" | "!" if !prefix => {
@@ -864,7 +882,10 @@ fn skip_trivia(source: &str, reading: &mut Reading) -> Option<usize> {
     let mut index = reading.position;
     loop {
         let rest = &source[index..];
-        let next = rest.chars().next()?;
+        let Some(next) = rest.chars().next() else {
+            reading.position = index;
+            return None;
+        };
         if matches!(next, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
             reading.newline = true;
             index += next.len_utf8();
@@ -873,12 +894,17 @@ fn skip_trivia(source: &str, reading: &mut Reading) -> Option<usize> {
         } else if rest.starts_with("//") {
             index += rest.find(['\n', '\r']).unwrap_or(rest.len());
         } else if let Some(comment) = rest.strip_prefix("/*") {
-            let end = comment.find("*/")? + 4;
+            let Some(rel_end) = comment.find("*/") else {
+                reading.position = index;
+                return None;
+            };
+            let end = rel_end + 4;
             if rest[..end].contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
                 reading.newline = true;
             }
             index += end;
         } else {
+            reading.position = index;
             return Some(index);
         }
     }
@@ -986,3 +1012,92 @@ const PUNCTUATORS: &[&str] = &[
     "<<", ">>", "{", "}", "(", ")", "[", "]", ";", ",", "<", ">", "+", "-", "*", "%", "&", "|",
     "^", "!", "~", "?", ":", "=", ".", "@",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minified_paren_division_with_slash_strings_passes() {
+        // Reproduces helium-11 smoking gun: single-line minified JS with many `)/`
+        // divisions followed by strings containing `/`.
+        let mut src = String::from("const __m={};");
+        for i in 0..80 {
+            src.push_str(&format!(
+                "__m[\"/Users/dev/pkg/mod_{i}.tsx\"]=function(e){{const n=Math.max(0,(44-e.width)/2);return{{t:(n+1)/2,r:\"/path/to/{i}\"}}}};"
+            ));
+        }
+        assert!(check_for_lang(&src, false).is_ok());
+    }
+
+    #[test]
+    fn trailing_eof_block_and_line_comments_pass() {
+        let mut src = String::from("const VOLUME_HEIGHT = 44;\n/**\n");
+        for i in 0..200 {
+            src.push_str(&format!(" * documentation word{i} explaining chart geometry\n"));
+        }
+        src.push_str(" */");
+        assert!(check_for_lang(&src, false).is_ok());
+
+        let mut line_src = String::from("const X = 1;\n");
+        for i in 0..200 {
+            line_src.push_str(&format!("// trailing comment line {i} with words\n"));
+        }
+        line_src.push_str("// final line without newline");
+        assert!(check_for_lang(&line_src, false).is_ok());
+    }
+
+    #[test]
+    fn flat_binary_chain_and_comparisons_pass() {
+        let terms: Vec<String> = (0..120).map(|i| format!("(a+{i})/b")).collect();
+        let src = format!("const total = {};", terms.join(" + "));
+        assert!(check_for_lang(&src, false).is_ok());
+
+        let cmp_terms: Vec<String> = (0..120).map(|i| format!("a{i} < b{i}")).collect();
+        let cmp_src = format!("const ok = {};", cmp_terms.join(" && "));
+        assert!(check_for_lang(&cmp_src, false).is_ok());
+    }
+
+    #[test]
+    fn regex_after_head_close_and_block_close_passes() {
+        let mut src = String::from("let ok = true;");
+        for i in 0..50 {
+            src.push_str(&format!(
+                "if (x{i}) /foo\\/bar/.test(s); {{ f(); }} /baz\\/qux/.test(s); for (const v of /abc/) {{}}"
+            ));
+        }
+        assert!(check_for_lang(&src, false).is_ok());
+    }
+
+    #[test]
+    fn deep_nesting_and_deep_regex_still_rejected() {
+        let deep_parens = format!("const x = {}1{};", "(".repeat(220), ")".repeat(220));
+        let err = check_for_lang(&deep_parens, false).unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::Syntax);
+        assert!(err.message.contains("nests too deeply"));
+
+        let deep_jsx = format!(
+            "export const Deep = () => {}x{};",
+            "<div>".repeat(240),
+            "</div>".repeat(240)
+        );
+        let err = check_for_lang(&deep_jsx, true).unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::Syntax);
+        assert!(err.message.contains("nests too deeply"));
+
+        let deep_re = format!(
+            "(/{}a{}/.test('a') ? 1 : 0) + [{}].length",
+            "(".repeat(25),
+            ")".repeat(25),
+            "0,".repeat(320)
+        );
+        let err = check_for_lang(&deep_re, false).unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::Regex);
+        assert!(err.message.contains("nests too deeply"));
+
+        let huge_chain = format!("const x = {};", vec!["a"; 700].join("+"));
+        let err = check_for_lang(&huge_chain, false).unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::Syntax);
+        assert!(err.message.contains("nests too deeply"));
+    }
+}

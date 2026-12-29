@@ -478,13 +478,48 @@ struct CompiledInner {
     source_map_json: Option<String>,
 }
 
+fn extract_root_bindings(scoping: &oxc::semantic::Scoping) -> (Vec<String>, BTreeSet<String>) {
+    let root = scoping.root_scope_id();
+    let mut top_level = Vec::new();
+    let mut root_names = BTreeSet::new();
+    for (name, symbol) in scoping.get_bindings(root) {
+        let name = name.as_str();
+        root_names.insert(name.to_owned());
+        if !scoping.symbol_flags(*symbol).is_import() && is_bindable_identifier(name) {
+            top_level.push((scoping.symbol_span(*symbol).start, name.to_owned()));
+        }
+    }
+    root_names.extend(
+        scoping
+            .root_unresolved_references()
+            .keys()
+            .map(|name| name.as_str().to_owned()),
+    );
+    top_level.sort();
+    (
+        top_level.into_iter().map(|(_, name)| name).collect(),
+        root_names,
+    )
+}
+
 fn collect_js_metadata_and_instrument(
     source: &str,
     language: Language,
     options: &CompileOptions<'_>,
 ) -> Result<CompiledInner, CompileError> {
+    collect_js_metadata_and_instrument_inner(source, language, options, true)
+}
+
+fn collect_js_metadata_and_instrument_inner(
+    source: &str,
+    language: Language,
+    options: &CompileOptions<'_>,
+    check_nesting: bool,
+) -> Result<CompiledInner, CompileError> {
     let allocator = Allocator::default();
-    nesting::check_for_lang(source, language.is_jsx())?;
+    if check_nesting {
+        nesting::check_for_lang(source, language.is_jsx())?;
+    }
     let parsed = Parser::new(&allocator, source, language.source_type())
         .with_options(parse_options())
         .parse();
@@ -521,29 +556,13 @@ fn collect_js_metadata_and_instrument(
     }
 
     let scoping = semantic.semantic.scoping();
-    let root = scoping.root_scope_id();
-    let mut top_level = Vec::new();
-    let mut root_names = BTreeSet::new();
-    for (name, symbol) in scoping.get_bindings(root) {
-        let name = name.as_str();
-        root_names.insert(name.to_owned());
-        if !scoping.symbol_flags(*symbol).is_import() && is_bindable_identifier(name) {
-            top_level.push((scoping.symbol_span(*symbol).start, name.to_owned()));
-        }
-    }
-    root_names.extend(
-        scoping
-            .root_unresolved_references()
-            .keys()
-            .map(|name| name.as_str().to_owned()),
-    );
-    top_level.sort();
+    let (top_level, mut root_names) = extract_root_bindings(scoping);
 
     if !options.instrument_stack_checks {
         return Ok(CompiledInner {
             code: source.to_owned(),
             imports: scan.specifiers,
-            top_level: top_level.into_iter().map(|(_, name)| name).collect(),
+            top_level,
             root_names: root_names.into_iter().collect(),
             insertions: Vec::new(),
             mappings: Vec::new(),
@@ -590,7 +609,7 @@ fn collect_js_metadata_and_instrument(
     Ok(CompiledInner {
         code,
         imports: scan.specifiers,
-        top_level: top_level.into_iter().map(|(_, name)| name).collect(),
+        top_level,
         root_names: root_names.into_iter().collect(),
         insertions,
         mappings: Vec::new(),
@@ -745,7 +764,23 @@ fn compile_impl(
     } else {
         Language::JavaScript
     };
-    let post = collect_js_metadata_and_instrument(&generated.code, output_lang, options)?;
+    if !options.instrument_stack_checks {
+        let mut post_scan = ImportScan::new(options.freeze_specifier);
+        post_scan.visit_program(&program);
+        let post_semantic = SemanticBuilder::new().build(&program);
+        let (top_level, root_names) = extract_root_bindings(post_semantic.semantic.scoping());
+        return Ok(CompiledInner {
+            code: generated.code,
+            imports: post_scan.specifiers,
+            top_level,
+            root_names: root_names.into_iter().collect(),
+            insertions: Vec::new(),
+            mappings,
+            source_map_json,
+        });
+    }
+    let post =
+        collect_js_metadata_and_instrument_inner(&generated.code, output_lang, options, false)?;
     Ok(CompiledInner {
         code: post.code,
         imports: post.imports,
@@ -1416,4 +1451,60 @@ pub unsafe extern "C" fn boxc_dealloc(ptr: *mut u8, len: usize) {
             }
         }
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minify_single_line_with_paren_division_and_paths_succeeds() {
+        let mut src = String::from("import { mount } from \"tinto\";\nconst __m = {};\n");
+        for i in 0..60 {
+            src.push_str(&format!(
+                "__m[\"/Users/dev/pkg/m{i}.tsx\"] = function(req, exp) {{\n  const n = Math.max(0, (44 - exp.width) / 2);\n  return {{ top: (n + {i}) / 2, p: \"/a/b/{i}\" }};\n}};\n"
+            ));
+        }
+        src.push_str("export default mount(__m);\n");
+        let opts = CompileOptions {
+            source_map: false,
+            instrument_stack_checks: false,
+            freeze_specifier: None,
+            jsx: JsxConfig::default(),
+            filename: Some("bundle.js"),
+            emit_v3_sourcemap: false,
+            allow_dynamic_import: true,
+            minify: true,
+            ascii_only: true,
+        };
+        let compiled = compile_impl(&src, Language::JavaScript, &opts).expect("minify should pass");
+        assert_eq!(compiled.imports, vec!["tinto".to_string()]);
+        assert!(!compiled.code.is_empty());
+        assert!(compiled.code.len() < src.len());
+    }
+
+    #[test]
+    fn ts_transform_skips_reparse_and_preserves_metadata() {
+        let src = r#"
+import type { Foo } from "./types";
+import { bar } from "./bar";
+export const answer: number = bar(42);
+/** trailing comment with lots of prose */
+"#;
+        let opts = CompileOptions {
+            source_map: false,
+            instrument_stack_checks: false,
+            freeze_specifier: None,
+            jsx: JsxConfig::default(),
+            filename: Some("mod.ts"),
+            emit_v3_sourcemap: false,
+            allow_dynamic_import: true,
+            minify: true,
+            ascii_only: true,
+        };
+        let compiled = compile_impl(src, Language::TypeScript, &opts).expect("ts minify pass");
+        assert_eq!(compiled.imports, vec!["./bar".to_string()]);
+        assert!(compiled.top_level.contains(&"answer".to_string()));
+        assert!(!compiled.top_level.contains(&"Foo".to_string()));
+    }
 }
