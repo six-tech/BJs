@@ -16,12 +16,10 @@ Package {
         linux: Link {
             lib_dirs: ["native/out"]
             libs: ["bquickjs_shim"]
-            ld_flags: ["-Wl,-rpath,native/out"]
         }
         macos: Link {
             lib_dirs: ["native/out"]
             libs: ["bquickjs_shim"]
-            ld_flags: ["-Wl,-rpath,native/out"]
         }
     }
 }

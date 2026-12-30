@@ -13,12 +13,10 @@ Package {
         linux: Link {
             lib_dirs: ["native/target/release"]
             libs: ["boxc_native"]
-            ld_flags: ["-Wl,-rpath,native/target/release"]
         }
         macos: Link {
             lib_dirs: ["native/target/release"]
             libs: ["boxc_native"]
-            ld_flags: ["-Wl,-rpath,native/target/release"]
         }
     }
     deps: [
