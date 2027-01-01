@@ -29,11 +29,16 @@
 #include <malloc.h>
 #else
 #include <pthread.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
 #else
 #include <malloc.h>
+#endif
+#if defined(__aarch64__) || defined(__x86_64__)
+#define BQS_USE_POSIX_CORO 1
 #endif
 #endif
 
@@ -48,6 +53,8 @@
 #include <string.h>
 
 #include "bquickjs_tier2.h"
+#include "bquickjs_rx.h"
+#include "bquickjs_ops.h"
 #include "vendor/quickjs.h"
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -64,6 +71,12 @@
 
 #define BQS_APP_BYTECODE_MAGIC    "BQBC"
 #define BQS_APP_BYTECODE_VERSION  "quickjs-ng-0.18.0+d7215b0/bc29/le"
+
+/* Inline tagged int32 JsValId: avoids BqsAppValSlot alloc/free and coroutine swaps. */
+#define BQS_APP_VAL_INT32_TAG     (1ULL << 63)
+#define BQS_APP_IS_I32_VAL(id)    (((id) & BQS_APP_VAL_INT32_TAG) != 0ULL)
+#define BQS_APP_MAKE_I32_VAL(v)   (BQS_APP_VAL_INT32_TAG | (uint64_t)(uint32_t)(v))
+#define BQS_APP_GET_I32_VAL(id)   ((int32_t)(uint32_t)((id) & 0xFFFFFFFFULL))
 
 /* Worker loop opcodes */
 enum {
@@ -130,6 +143,8 @@ static uint64_t bqs_app_thread_cpu_ns(void) {
     uint64_t k = ((uint64_t)kernel.dwHighDateTime << 32) | (uint64_t)kernel.dwLowDateTime;
     uint64_t u = ((uint64_t)user.dwHighDateTime << 32) | (uint64_t)user.dwLowDateTime;
     return (k + u) * 100ULL;
+#elif defined(__APPLE__)
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #else
     struct timespec ts;
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
@@ -387,15 +402,22 @@ typedef struct BqsAppDispatchFrame {
     uint64_t req_host_id;
     uint32_t req_member_id;
     uint64_t req_receiver;
+    uint64_t inline_args[8];
     uint64_t *req_args;
     uint32_t req_argc;
     BqsAppBuf req_name;
+    const char *req_name_view;
+    size_t req_name_view_len;
     BqsAppBuf req_payload;
+    const uint8_t *req_payload_view;
+    size_t req_payload_view_len;
 
     int32_t reply_kind;
     uint64_t reply_val_or_host_id;
     int32_t reply_diag_kind;
     BqsAppBuf reply_payload;
+    const uint8_t *reply_payload_view;
+    size_t reply_payload_view_len;
 } BqsAppDispatchFrame;
 
 typedef struct BqsAppVm {
@@ -423,6 +445,8 @@ typedef struct BqsAppVm {
     /* QuickJS runtime & context */
     JSRuntime *rt;
     JSContext *ctx;
+    BqsRxGraph *rx;
+    BqsOpWriter *ops;
 
     /* Value root slab (0..3 are immortals; slots map to index + 4) */
     BqsAppValSlot *vals;
@@ -498,6 +522,12 @@ typedef struct BqsAppVm {
     LPVOID js_fiber;
     LPVOID caller_fiber;
     bool caller_converted;
+#elif defined(BQS_USE_POSIX_CORO)
+    void *coro_stack;
+    size_t coro_stack_size;
+    void *js_sp;
+    void *caller_sp;
+    bool coro_started;
 #else
     pthread_t thread;
     bool thread_started;
@@ -565,6 +595,26 @@ static BqsAppVm *bqs_app_state_of_runtime(JSRuntime *rt) {
     return NULL;
 }
 
+struct BqsAppVm *bqs_app_vm_of_runtime(JSRuntime *rt) {
+    return bqs_app_state_of_runtime(rt);
+}
+
+BqsRxGraph *bqs_app_vm_rx(struct BqsAppVm *vm) {
+    return vm ? vm->rx : NULL;
+}
+
+void bqs_app_vm_set_rx(struct BqsAppVm *vm, BqsRxGraph *rx) {
+    if (vm) vm->rx = rx;
+}
+
+BqsOpWriter *bqs_app_vm_ops(struct BqsAppVm *vm) {
+    return vm ? vm->ops : NULL;
+}
+
+void bqs_app_vm_set_ops(struct BqsAppVm *vm, BqsOpWriter *ops) {
+    if (vm) vm->ops = ops;
+}
+
 /* ---------- Global VM Handle Table (thread-safe generational IDs) ---------- */
 
 typedef struct BqsAppSlot {
@@ -575,6 +625,10 @@ typedef struct BqsAppSlot {
 static BqsAppSlot *g_app_slots = NULL;
 static size_t g_app_slots_cap = 0;
 static uint64_t g_app_next_gen = 1;
+static atomic_uint_fast64_t g_app_slots_epoch = 1;
+static BQS_THREAD_LOCAL uint64_t g_tl_slot_epoch = 0;
+static BQS_THREAD_LOCAL uint64_t g_tl_slot_handle = 0;
+static BQS_THREAD_LOCAL BqsAppVm *g_tl_slot_vm = NULL;
 
 #ifdef _WIN32
 static SRWLOCK g_app_slots_lock = SRWLOCK_INIT;
@@ -630,6 +684,10 @@ static BqsAppVm *bqs_app_slot_get(uint64_t handle) {
     if (handle == 0) {
         return NULL;
     }
+    uint64_t ep = atomic_load_explicit(&g_app_slots_epoch, memory_order_acquire);
+    if (ep == g_tl_slot_epoch && handle == g_tl_slot_handle && g_tl_slot_vm != NULL) {
+        return g_tl_slot_vm;
+    }
     size_t slot_1 = (size_t)(handle & 0xFFFFFFULL);
     uint64_t gen = handle >> 24;
     if (slot_1 == 0) {
@@ -642,6 +700,11 @@ static BqsAppVm *bqs_app_slot_get(uint64_t handle) {
         vm = g_app_slots[idx].vm;
     }
     bqs_app_unlock();
+    if (vm != NULL) {
+        g_tl_slot_epoch = ep;
+        g_tl_slot_handle = handle;
+        g_tl_slot_vm = vm;
+    }
     return vm;
 }
 
@@ -661,8 +724,13 @@ static BqsAppVm *bqs_app_slot_remove(uint64_t handle) {
         vm = g_app_slots[idx].vm;
         g_app_slots[idx].vm = NULL;
         g_app_slots[idx].gen = 0;
+        atomic_fetch_add_explicit(&g_app_slots_epoch, 1, memory_order_release);
     }
     bqs_app_unlock();
+    if (g_tl_slot_handle == handle) {
+        g_tl_slot_handle = 0;
+        g_tl_slot_vm = NULL;
+    }
     return vm;
 }
 
@@ -1021,6 +1089,9 @@ static uint64_t bqs_app_val_insert(BqsAppVm *vm, JSValue owned_val) {
     if (JS_IsBool(owned_val)) {
         return JS_VALUE_GET_BOOL(owned_val) ? BQS_APP_VAL_TRUE : BQS_APP_VAL_FALSE;
     }
+    if (JS_VALUE_GET_TAG(owned_val) == JS_TAG_INT) {
+        return BQS_APP_MAKE_I32_VAL(JS_VALUE_GET_INT(owned_val));
+    }
     uint32_t idx = UINT32_MAX;
     if (vm->vals_free_head != UINT32_MAX) {
         idx = vm->vals_free_head;
@@ -1050,7 +1121,7 @@ static uint64_t bqs_app_val_insert(BqsAppVm *vm, JSValue owned_val) {
         vm->vals_cap = nc;
     }
     uint64_t gen = vm->vals_next_gen++;
-    if (gen == 0 || gen > 0xFFFFFFFFFFULL) {
+    if (gen == 0 || gen > 0x7FFFFFFFFFULL) {
         vm->vals_next_gen = 1;
         gen = vm->vals_next_gen++;
     }
@@ -1066,6 +1137,10 @@ static bool bqs_app_val_get(BqsAppVm *vm, uint64_t raw_id, JSValue *out_val) {
     if (raw_id == BQS_APP_VAL_NULL) { *out_val = JS_NULL; return true; }
     if (raw_id == BQS_APP_VAL_FALSE) { *out_val = JS_FALSE; return true; }
     if (raw_id == BQS_APP_VAL_TRUE) { *out_val = JS_TRUE; return true; }
+    if (BQS_APP_IS_I32_VAL(raw_id)) {
+        *out_val = JS_NewInt32(vm->ctx, BQS_APP_GET_I32_VAL(raw_id));
+        return true;
+    }
     uint32_t slot_p4 = (uint32_t)(raw_id & 0xFFFFFFULL);
     uint64_t gen = raw_id >> 24;
     if (slot_p4 < 4u || gen == 0) {
@@ -1080,7 +1155,7 @@ static bool bqs_app_val_get(BqsAppVm *vm, uint64_t raw_id, JSValue *out_val) {
 }
 
 static void bqs_app_val_free(BqsAppVm *vm, uint64_t raw_id) {
-    if (raw_id < 4ULL) {
+    if (raw_id < 4ULL || BQS_APP_IS_I32_VAL(raw_id)) {
         return;
     }
     uint32_t slot_p4 = (uint32_t)(raw_id & 0xFFFFFFULL);
@@ -1104,7 +1179,7 @@ static void bqs_app_val_free(BqsAppVm *vm, uint64_t raw_id) {
 }
 
 static bool bqs_app_is_frame_temp_val(const BqsAppDispatchFrame *frame, uint64_t raw_id) {
-    if (!frame || raw_id < 4ULL) {
+    if (!frame || raw_id < 4ULL || BQS_APP_IS_I32_VAL(raw_id)) {
         return false;
     }
     if (frame->req_receiver == raw_id) {
@@ -1124,6 +1199,7 @@ static JSValue bqs_app_val_take_reply(BqsAppVm *vm, const BqsAppDispatchFrame *f
     if (raw_id == BQS_APP_VAL_NULL) return JS_NULL;
     if (raw_id == BQS_APP_VAL_FALSE) return JS_FALSE;
     if (raw_id == BQS_APP_VAL_TRUE) return JS_TRUE;
+    if (BQS_APP_IS_I32_VAL(raw_id)) return JS_NewInt32(vm->ctx, BQS_APP_GET_I32_VAL(raw_id));
     uint32_t slot_p4 = (uint32_t)(raw_id & 0xFFFFFFULL);
     uint64_t gen = raw_id >> 24;
     if (slot_p4 < 4u || gen == 0) {
@@ -1281,6 +1357,100 @@ static void bqs_app_switch_to_worker(BqsAppVm *vm) {
             ConvertFiberToThread();
         }
     }
+}
+
+#elif defined(BQS_USE_POSIX_CORO)
+
+extern void bqs_coro_swap(void **from_sp, void *to_sp);
+extern void bqs_coro_trampoline(void);
+static void bqs_app_worker_loop(BqsAppVm *vm);
+
+__attribute__((used, noinline, visibility("hidden")))
+void bqs_app_coro_entry_c(BqsAppVm *vm) {
+    bqs_app_worker_loop(vm);
+}
+
+#if defined(__APPLE__)
+#define BQS_ASM_SYM(name) "_" #name
+#define BQS_ASM_VIS(name) ".private_extern _" #name "\n"
+#else
+#define BQS_ASM_SYM(name) #name
+#define BQS_ASM_VIS(name) ".hidden " #name "\n"
+#endif
+
+#if defined(__aarch64__)
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    BQS_ASM_VIS(bqs_coro_swap)
+    BQS_ASM_SYM(bqs_coro_swap) ":\n"
+    "  sub sp, sp, #160\n"
+    "  stp x19, x20, [sp, #0]\n"
+    "  stp x21, x22, [sp, #16]\n"
+    "  stp x23, x24, [sp, #32]\n"
+    "  stp x25, x26, [sp, #48]\n"
+    "  stp x27, x28, [sp, #64]\n"
+    "  stp x29, x30, [sp, #80]\n"
+    "  stp d8,  d9,  [sp, #96]\n"
+    "  stp d10, d11, [sp, #112]\n"
+    "  stp d12, d13, [sp, #128]\n"
+    "  stp d14, d15, [sp, #144]\n"
+    "  mov x9, sp\n"
+    "  str x9, [x0]\n"
+    "  mov sp, x1\n"
+    "  ldp x19, x20, [sp, #0]\n"
+    "  ldp x21, x22, [sp, #16]\n"
+    "  ldp x23, x24, [sp, #32]\n"
+    "  ldp x25, x26, [sp, #48]\n"
+    "  ldp x27, x28, [sp, #64]\n"
+    "  ldp x29, x30, [sp, #80]\n"
+    "  ldp d8,  d9,  [sp, #96]\n"
+    "  ldp d10, d11, [sp, #112]\n"
+    "  ldp d12, d13, [sp, #128]\n"
+    "  ldp d14, d15, [sp, #144]\n"
+    "  add sp, sp, #160\n"
+    "  ret\n"
+    ".p2align 2\n"
+    BQS_ASM_VIS(bqs_coro_trampoline)
+    BQS_ASM_SYM(bqs_coro_trampoline) ":\n"
+    "  mov x0, x19\n"
+    "  bl " BQS_ASM_SYM(bqs_app_coro_entry_c) "\n"
+);
+#elif defined(__x86_64__)
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    BQS_ASM_VIS(bqs_coro_swap)
+    BQS_ASM_SYM(bqs_coro_swap) ":\n"
+    "  pushq %rbp\n"
+    "  pushq %rbx\n"
+    "  pushq %r12\n"
+    "  pushq %r13\n"
+    "  pushq %r14\n"
+    "  pushq %r15\n"
+    "  movq %rsp, (%rdi)\n"
+    "  movq %rsi, %rsp\n"
+    "  popq %r15\n"
+    "  popq %r14\n"
+    "  popq %r13\n"
+    "  popq %r12\n"
+    "  popq %rbx\n"
+    "  popq %rbp\n"
+    "  retq\n"
+    ".p2align 4\n"
+    BQS_ASM_VIS(bqs_coro_trampoline)
+    BQS_ASM_SYM(bqs_coro_trampoline) ":\n"
+    "  movq %r12, %rdi\n"
+    "  callq " BQS_ASM_SYM(bqs_app_coro_entry_c) "\n"
+);
+#endif
+
+static void bqs_app_yield_to_caller(BqsAppVm *vm) {
+    bqs_coro_swap(&vm->js_sp, vm->caller_sp);
+}
+
+static void bqs_app_switch_to_worker(BqsAppVm *vm) {
+    bqs_coro_swap(&vm->caller_sp, vm->js_sp);
 }
 
 #else
@@ -1462,13 +1632,21 @@ static void bqs_app_frame_free_temps(BqsAppVm *vm, BqsAppDispatchFrame *frame) {
         for (uint32_t i = 0; i < frame->req_argc; i++) {
             bqs_app_val_free(vm, frame->req_args[i]);
         }
-        free(frame->req_args);
+        if (frame->req_args != frame->inline_args) {
+            free(frame->req_args);
+        }
         frame->req_args = NULL;
         frame->req_argc = 0;
     }
     bqs_app_buf_free(&frame->req_name);
+    frame->req_name_view = NULL;
+    frame->req_name_view_len = 0;
     bqs_app_buf_free(&frame->req_payload);
+    frame->req_payload_view = NULL;
+    frame->req_payload_view_len = 0;
     bqs_app_buf_free(&frame->reply_payload);
+    frame->reply_payload_view = NULL;
+    frame->reply_payload_view_len = 0;
 }
 
 static JSValue bqs_app_dispatch_trampoline(
@@ -1506,11 +1684,15 @@ static JSValue bqs_app_dispatch_trampoline(
     frame.req_member_id = member_id;
     frame.req_receiver = bqs_app_val_insert(vm, JS_DupValue(ctx, receiver));
     if (argc > 0 && argv) {
-        frame.req_args = (uint64_t *)calloc((size_t)argc, sizeof(uint64_t));
-        if (!frame.req_args) {
-            bqs_app_frame_free_temps(vm, &frame);
-            bqs_app_trip_oom(vm);
-            return JS_ThrowOutOfMemory(ctx);
+        if ((size_t)argc <= 8u) {
+            frame.req_args = frame.inline_args;
+        } else {
+            frame.req_args = (uint64_t *)calloc((size_t)argc, sizeof(uint64_t));
+            if (!frame.req_args) {
+                bqs_app_frame_free_temps(vm, &frame);
+                bqs_app_trip_oom(vm);
+                return JS_ThrowOutOfMemory(ctx);
+            }
         }
         frame.req_argc = (uint32_t)argc;
         for (int i = 0; i < argc; i++) {
@@ -1518,14 +1700,16 @@ static JSValue bqs_app_dispatch_trampoline(
         }
     }
     if (name && name_len > 0) {
-        if (!bqs_app_buf_set(&frame.req_name, name, name_len)) {
-            bqs_app_frame_free_temps(vm, &frame);
-            bqs_app_trip_oom(vm);
-            return JS_ThrowOutOfMemory(ctx);
-        }
+        /* Zero-copy view: name stays alive for the entire suspended dispatch frame. */
+        frame.req_name_view = name;
+        frame.req_name_view_len = name_len;
     }
     if (payload && payload_len > 0) {
-        if (!bqs_app_buf_set(&frame.req_payload, payload, payload_len)) {
+        if (req_kind == BQS_APP_CALL_PACKED_OP) {
+            /* Zero-copy view: ArrayBuffer stays rooted on this suspended coroutine stack. */
+            frame.req_payload_view = payload;
+            frame.req_payload_view_len = payload_len;
+        } else if (!bqs_app_buf_set(&frame.req_payload, payload, payload_len)) {
             bqs_app_frame_free_temps(vm, &frame);
             bqs_app_trip_oom(vm);
             return JS_ThrowOutOfMemory(ctx);
@@ -1567,7 +1751,9 @@ static JSValue bqs_app_dispatch_trampoline(
             ret = JS_ThrowTypeError(ctx, "Constructed reply is only valid in a class constructor");
         }
     } else if (frame.reply_kind == BQS_APP_REPLY_BYTES) {
-        ret = JS_NewUint8ArrayCopy(ctx, frame.reply_payload.data, frame.reply_payload.len);
+        const uint8_t *rp = frame.reply_payload_view ? frame.reply_payload_view : frame.reply_payload.data;
+        size_t rlen = frame.reply_payload_view ? frame.reply_payload_view_len : frame.reply_payload.len;
+        ret = JS_NewUint8ArrayCopy(ctx, rp, rlen);
     } else {
         ret = bqs_app_throw_reply_diag(ctx, frame.reply_diag_kind, &frame.reply_payload);
     }
@@ -1625,9 +1811,10 @@ static JSValue bqs_app_member_trampoline(
         }
         host_id = data->host_id;
     }
+    JSValueConst recv = meta->is_static ? JS_UNDEFINED : this_val;
     return bqs_app_dispatch_trampoline(
         vm, ctx, meta->call_kind, meta->class_id, host_id, meta->member_id,
-        this_val, argc, argv,
+        recv, argc, argv,
         meta->name, meta->name ? strlen(meta->name) : 0,
         NULL, 0, NULL, JS_UNDEFINED);
 }
@@ -1703,6 +1890,20 @@ static JSValue bqs_app_js_submit_ops(
         NULL, 0, ptr, len, NULL, JS_UNDEFINED);
     JS_FreeValue(ctx, ab_guard);
     return ret;
+}
+
+JSValue bqs_app_dispatch_packed_ops_raw(
+    struct BqsAppVm *vm,
+    JSContext *ctx,
+    const uint8_t *data,
+    size_t len) {
+    if (!vm || !ctx) {
+        return JS_ThrowInternalError(ctx, "VM unavailable");
+    }
+    return bqs_app_dispatch_trampoline(
+        vm, ctx, BQS_APP_CALL_PACKED_OP, 0, 0, 0,
+        JS_UNDEFINED, 0, NULL,
+        NULL, 0, data, len, NULL, JS_UNDEFINED);
 }
 
 /* ---------- Promise Rejection Tracker ---------- */
@@ -2249,6 +2450,18 @@ static void bqs_app_do_setup(BqsAppVm *vm) {
     size_t setup_stack = eff_stack > BQS_APP_SETUP_STACK_MIN ? eff_stack : BQS_APP_SETUP_STACK_MIN;
     JS_SetMaxStackSize(rt, setup_stack);
     JS_UpdateStackTop(rt);
+    {
+        /* Raise default GC threshold from 256 KiB to 16 MiB (capped to memory_limit / 4
+         * for tight memory ceilings, floor 256 KiB) to avoid 10-40ms GC pauses on large bundles. */
+        size_t gc_thresh = 16u * 1024u * 1024u;
+        if (vm->memory_limit > 0 && gc_thresh > vm->memory_limit / 4u) {
+            gc_thresh = vm->memory_limit / 4u;
+            if (gc_thresh < 256u * 1024u) {
+                gc_thresh = 256u * 1024u;
+            }
+        }
+        JS_SetGCThreshold(rt, gc_thresh);
+    }
     JS_SetInterruptHandler(rt, bqs_app_interrupt_handler, vm);
     JS_SetHostPromiseRejectionTracker(rt, bqs_app_rejection_tracker, vm);
     JS_SetModuleLoaderFunc(rt, bqs_app_module_normalize, bqs_app_module_loader, vm);
@@ -2306,6 +2519,13 @@ static void bqs_app_do_setup(BqsAppVm *vm) {
                               JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
     JS_FreeValue(ctx, global);
 
+    /* Install native C23 Solid 1.9 reactive classes & zero-JSON binary op writer. */
+    if (!bqs_rx_install(vm, rt, ctx) || !bqs_ops_install(vm, rt, ctx)) {
+        bqs_app_set_diag(vm, BQS_DIAG_MEMORY_LIMIT, "failed to initialize native reactive/op bridges");
+        vm->status = BQS_APP_STATUS_ERR;
+        return;
+    }
+
     if (vm->flags & BQS_APP_FLAG_HARDEN) {
         JSValue h = JS_Eval(ctx, BQS_APP_HARDEN_SOURCE, strlen(BQS_APP_HARDEN_SOURCE),
                             "<bquickjs-harden>", JS_EVAL_TYPE_GLOBAL);
@@ -2346,6 +2566,15 @@ static void bqs_app_do_teardown_on_worker(BqsAppVm *vm) {
     }
     if (vm->ctx) {
         JS_SetContextOpaque(vm->ctx, NULL);
+    }
+
+    if (vm->rx) {
+        bqs_rx_free_all(vm->rx, vm->rt);
+        vm->rx = NULL;
+    }
+    if (vm->ops) {
+        bqs_ops_free(vm->ops, vm->rt);
+        vm->ops = NULL;
     }
 
     if (vm->rt) {
@@ -2592,7 +2821,14 @@ static void bqs_app_do_register_class(BqsAppVm *vm) {
         return;
     }
 
-    JSValue proto = JS_NewObject(ctx);
+    JSValue proto;
+    if (callable) {
+        JSValue fn_proto = JS_GetFunctionProto(ctx);
+        proto = JS_NewObjectProto(ctx, fn_proto);
+        JS_FreeValue(ctx, fn_proto);
+    } else {
+        proto = JS_NewObject(ctx);
+    }
     if (JS_IsException(proto)) {
         free(cname);
         bqs_app_capture_exception(vm, ctx, JS_GetException(ctx));
@@ -3806,10 +4042,10 @@ static void bqs_app_worker_loop(BqsAppVm *vm) {
         if (op == BQS_APP_OP_EXIT) {
             bqs_app_do_teardown_on_worker(vm);
             vm->status = BQS_APP_STATUS_OK;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(BQS_USE_POSIX_CORO)
             bqs_app_yield_to_caller(vm);
 #else
-            /* POSIX: signal caller and return immediately (never yield on EXIT). */
+            /* POSIX pthread fallback: signal caller and return immediately. */
             pthread_mutex_lock(&vm->mu);
             vm->turn = 0;
             pthread_cond_signal(&vm->cv_caller);
@@ -3826,7 +4062,7 @@ static void bqs_app_worker_loop(BqsAppVm *vm) {
 static VOID WINAPI bqs_app_fiber_entry(LPVOID param) {
     bqs_app_worker_loop((BqsAppVm *)param);
 }
-#else
+#elif !defined(BQS_USE_POSIX_CORO)
 static void *bqs_app_pthread_entry(void *param) {
     BqsAppVm *vm = (BqsAppVm *)param;
     pthread_mutex_lock(&vm->mu);
@@ -3854,6 +4090,22 @@ static void bqs_app_free_vm(BqsAppVm *vm) {
         bqs_app_switch_to_worker(vm);
         DeleteFiber(vm->js_fiber);
         vm->js_fiber = NULL;
+    }
+#elif defined(BQS_USE_POSIX_CORO)
+    if (vm->coro_started) {
+        while (vm->dispatch_depth > 0) {
+            vm->abort_flag = true;
+            vm->op = BQS_APP_OP_RESUME;
+            bqs_app_switch_to_worker(vm);
+        }
+        vm->op = BQS_APP_OP_EXIT;
+        bqs_app_switch_to_worker(vm);
+        vm->coro_started = false;
+    }
+    if (vm->coro_stack) {
+        munmap(vm->coro_stack, vm->coro_stack_size);
+        vm->coro_stack = NULL;
+        vm->coro_stack_size = 0;
     }
 #else
     if (vm->thread_started) {
@@ -3966,6 +4218,39 @@ BQS_EXPORT uint64_t bqs_app_create(
         bqs_app_write_err("failed to create Windows JS fiber", BQS_DIAG_HOST_ERROR,
                           err_buf, err_cap, out_err_len, out_err_kind);
         return 0;
+    }
+#elif defined(BQS_USE_POSIX_CORO)
+    {
+        long ps = sysconf(_SC_PAGESIZE);
+        size_t page_sz = (ps > 0) ? (size_t)ps : 4096u;
+        size_t total_sz = ((vm->fiber_reserve + page_sz + page_sz - 1u) / page_sz) * page_sz;
+        void *mem = mmap(NULL, total_sz, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mem == MAP_FAILED) {
+            free(vm);
+            bqs_app_write_err("failed to allocate POSIX coroutine stack", BQS_DIAG_HOST_ERROR,
+                              err_buf, err_cap, out_err_len, out_err_kind);
+            return 0;
+        }
+        (void)mprotect(mem, page_sz, PROT_NONE);
+        vm->coro_stack = mem;
+        vm->coro_stack_size = total_sz;
+        uintptr_t top = ((uintptr_t)mem + total_sz) & ~(uintptr_t)15u;
+#if defined(__aarch64__)
+        uint64_t *frame = (uint64_t *)(top - 160u);
+        memset(frame, 0, 160u);
+        frame[0] = (uint64_t)(uintptr_t)vm;                   /* x19 = vm */
+        frame[10] = 0;                                        /* x29 = fp */
+        frame[11] = (uint64_t)(uintptr_t)bqs_coro_trampoline; /* x30 = lr */
+        vm->js_sp = (void *)frame;
+#elif defined(__x86_64__)
+        uint64_t *frame = (uint64_t *)(top - 56u);
+        memset(frame, 0, 56u);
+        frame[3] = (uint64_t)(uintptr_t)vm;                   /* r12 = vm */
+        frame[6] = (uint64_t)(uintptr_t)bqs_coro_trampoline;  /* ret addr */
+        vm->js_sp = (void *)frame;
+#endif
+        vm->coro_started = true;
     }
 #else
     pthread_mutex_init(&vm->mu, NULL);
@@ -4158,7 +4443,7 @@ BQS_EXPORT size_t bqs_app_drain_finalized_begin(uint64_t handle) {
 }
 
 BQS_EXPORT int32_t bqs_app_dup_val(uint64_t handle, uint64_t val_id, uint64_t *out_val_id) {
-    if (val_id < 4ULL) {
+    if (val_id < 4ULL || BQS_APP_IS_I32_VAL(val_id)) {
         if (out_val_id) *out_val_id = val_id;
         return BQS_APP_STATUS_OK;
     }
@@ -4172,7 +4457,7 @@ BQS_EXPORT int32_t bqs_app_dup_val(uint64_t handle, uint64_t val_id, uint64_t *o
 }
 
 BQS_EXPORT void bqs_app_free_val(uint64_t handle, uint64_t val_id) {
-    if (val_id < 4ULL) return;
+    if (val_id < 4ULL || BQS_APP_IS_I32_VAL(val_id)) return;
     BqsAppVm *vm = bqs_app_slot_get(handle);
     if (!vm) return;
     vm->arg_u64_0 = val_id;
@@ -4184,43 +4469,53 @@ BQS_EXPORT int32_t bqs_app_val_tag(uint64_t handle, uint64_t val_id) {
     if (val_id == BQS_APP_VAL_UNDEFINED) return BQS_APP_TAG_UNDEFINED;
     if (val_id == BQS_APP_VAL_NULL) return BQS_APP_TAG_NULL;
     if (val_id == BQS_APP_VAL_FALSE || val_id == BQS_APP_VAL_TRUE) return BQS_APP_TAG_BOOL;
+    if (BQS_APP_IS_I32_VAL(val_id)) return BQS_APP_TAG_INT32;
     BqsAppVm *vm = bqs_app_slot_get(handle);
     if (!vm) return BQS_APP_TAG_OTHER;
-    vm->arg_u64_0 = val_id;
-    vm->op = BQS_APP_OP_VAL_TAG;
-    bqs_app_switch_to_worker(vm);
-    return vm->res_i32;
+    /* Direct inline read: worker is suspended while caller holds control. */
+    JSValue v = JS_UNDEFINED;
+    if (!bqs_app_val_get(vm, val_id, &v)) return BQS_APP_TAG_OTHER;
+    if (JS_IsUndefined(v)) return BQS_APP_TAG_UNDEFINED;
+    if (JS_IsNull(v)) return BQS_APP_TAG_NULL;
+    if (JS_IsBool(v)) return BQS_APP_TAG_BOOL;
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_INT) return BQS_APP_TAG_INT32;
+    if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(v))) return BQS_APP_TAG_FLOAT64;
+    if (JS_IsString(v)) return BQS_APP_TAG_STRING;
+    if (JS_IsSymbol(v)) return BQS_APP_TAG_SYMBOL;
+    if (JS_IsBigInt(v)) return BQS_APP_TAG_BIGINT;
+    if (JS_IsObject(v)) {
+        if (JS_IsArrayBuffer(v)) return BQS_APP_TAG_ARRAY_BUFFER;
+        if (JS_GetTypedArrayType(v) >= 0 || JS_IsDataView(v)) return BQS_APP_TAG_TYPED_ARRAY;
+        if (bqs_app_is_native_object(vm, v)) return BQS_APP_TAG_NATIVE_OBJECT;
+        if (JS_IsFunction(vm->ctx, v)) return BQS_APP_TAG_FUNCTION;
+        return BQS_APP_TAG_OBJECT;
+    }
+    return BQS_APP_TAG_OTHER;
 }
 
 BQS_EXPORT int32_t bqs_app_same_value(uint64_t handle, uint64_t a_id, uint64_t b_id) {
     if (a_id < 4ULL && b_id < 4ULL) {
         return (a_id == b_id) ? 1 : 0;
     }
+    if (BQS_APP_IS_I32_VAL(a_id) && BQS_APP_IS_I32_VAL(b_id)) {
+        return (a_id == b_id) ? 1 : 0;
+    }
     BqsAppVm *vm = bqs_app_slot_get(handle);
     if (!vm) return 0;
-    vm->arg_u64_0 = a_id;
-    vm->arg_u64_1 = b_id;
-    vm->op = BQS_APP_OP_SAME_VALUE;
-    bqs_app_switch_to_worker(vm);
-    return vm->res_i32;
+    JSValue a = JS_UNDEFINED, b = JS_UNDEFINED;
+    if (!bqs_app_val_get(vm, a_id, &a) || !bqs_app_val_get(vm, b_id, &b)) return 0;
+    return JS_IsSameValue(vm->ctx, a, b) ? 1 : 0;
 }
 
 BQS_EXPORT uint64_t bqs_app_new_i32(uint64_t handle, int32_t value) {
-    BqsAppVm *vm = bqs_app_slot_get(handle);
-    if (!vm) return BQS_APP_VAL_UNDEFINED;
-    vm->arg_i32_0 = value;
-    vm->op = BQS_APP_OP_NEW_I32;
-    bqs_app_switch_to_worker(vm);
-    return vm->res_u64;
+    (void)handle;
+    return BQS_APP_MAKE_I32_VAL(value);
 }
 
 BQS_EXPORT uint64_t bqs_app_new_f64(uint64_t handle, double value) {
     BqsAppVm *vm = bqs_app_slot_get(handle);
     if (!vm) return BQS_APP_VAL_UNDEFINED;
-    vm->arg_f64_0 = value;
-    vm->op = BQS_APP_OP_NEW_F64;
-    bqs_app_switch_to_worker(vm);
-    return vm->res_u64;
+    return bqs_app_val_insert(vm, JS_NewFloat64(vm->ctx, value));
 }
 
 BQS_EXPORT int32_t bqs_app_new_str(
@@ -4247,38 +4542,66 @@ BQS_EXPORT int32_t bqs_app_as_bool(uint64_t handle, uint64_t val_id, int32_t *ou
         if (out_val) *out_val = 1;
         return 1;
     }
-    if (val_id < 4ULL) {
+    if (val_id < 4ULL || BQS_APP_IS_I32_VAL(val_id)) {
         return 0;
     }
     BqsAppVm *vm = bqs_app_slot_get(handle);
     if (!vm) return 0;
-    vm->arg_u64_0 = val_id;
-    vm->op = BQS_APP_OP_AS_BOOL;
-    bqs_app_switch_to_worker(vm);
-    if (out_val) *out_val = vm->res_i32;
-    return vm->res_flag;
+    JSValue v = JS_UNDEFINED;
+    if (bqs_app_val_get(vm, val_id, &v) && JS_IsBool(v)) {
+        if (out_val) *out_val = JS_VALUE_GET_BOOL(v) ? 1 : 0;
+        return 1;
+    }
+    return 0;
 }
 
 BQS_EXPORT int32_t bqs_app_as_i32(uint64_t handle, uint64_t val_id, int32_t *out_val) {
+    if (BQS_APP_IS_I32_VAL(val_id)) {
+        if (out_val) *out_val = BQS_APP_GET_I32_VAL(val_id);
+        return 1;
+    }
     if (val_id < 4ULL) return 0;
     BqsAppVm *vm = bqs_app_slot_get(handle);
     if (!vm) return 0;
-    vm->arg_u64_0 = val_id;
-    vm->op = BQS_APP_OP_AS_I32;
-    bqs_app_switch_to_worker(vm);
-    if (out_val) *out_val = vm->res_i32;
-    return vm->res_flag;
+    JSValue v = JS_UNDEFINED;
+    if (bqs_app_val_get(vm, val_id, &v)) {
+        int tag = JS_VALUE_GET_TAG(v);
+        if (tag == JS_TAG_INT) {
+            if (out_val) *out_val = JS_VALUE_GET_INT(v);
+            return 1;
+        }
+        if (JS_TAG_IS_FLOAT64(tag)) {
+            double d = JS_VALUE_GET_FLOAT64(v);
+            if (isfinite(d) && trunc(d) == d && d >= -2147483648.0 && d <= 2147483647.0) {
+                if (out_val) *out_val = (int32_t)d;
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 BQS_EXPORT int32_t bqs_app_as_f64(uint64_t handle, uint64_t val_id, double *out_val) {
+    if (BQS_APP_IS_I32_VAL(val_id)) {
+        if (out_val) *out_val = (double)BQS_APP_GET_I32_VAL(val_id);
+        return 1;
+    }
     if (val_id < 4ULL) return 0;
     BqsAppVm *vm = bqs_app_slot_get(handle);
     if (!vm) return 0;
-    vm->arg_u64_0 = val_id;
-    vm->op = BQS_APP_OP_AS_F64;
-    bqs_app_switch_to_worker(vm);
-    if (out_val) *out_val = vm->res_f64;
-    return vm->res_flag;
+    JSValue v = JS_UNDEFINED;
+    if (bqs_app_val_get(vm, val_id, &v)) {
+        int tag = JS_VALUE_GET_TAG(v);
+        if (tag == JS_TAG_INT) {
+            if (out_val) *out_val = (double)JS_VALUE_GET_INT(v);
+            return 1;
+        }
+        if (JS_TAG_IS_FLOAT64(tag)) {
+            if (out_val) *out_val = JS_VALUE_GET_FLOAT64(v);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 BQS_EXPORT int32_t bqs_app_as_str_begin(
@@ -4286,7 +4609,7 @@ BQS_EXPORT int32_t bqs_app_as_str_begin(
     uint64_t val_id,
     int32_t *out_is_str,
     size_t *out_len) {
-    if (val_id < 4ULL) {
+    if (val_id < 4ULL || BQS_APP_IS_I32_VAL(val_id)) {
         if (out_is_str) *out_is_str = 0;
         if (out_len) *out_len = 0;
         return BQS_APP_STATUS_OK;
@@ -4387,7 +4710,7 @@ BQS_EXPORT int32_t bqs_app_call_fn_begin(
 }
 
 BQS_EXPORT int32_t bqs_app_byte_length(uint64_t handle, uint64_t val_id, uint64_t *out_len) {
-    if (val_id < 4ULL) return 0;
+    if (val_id < 4ULL || BQS_APP_IS_I32_VAL(val_id)) return 0;
     BqsAppVm *vm = bqs_app_slot_get(handle);
     if (!vm) return 0;
     vm->arg_u64_0 = val_id;
@@ -4731,8 +5054,16 @@ BQS_EXPORT int32_t bqs_app_resume(
     f->reply_val_or_host_id = val_or_host_id;
     f->reply_diag_kind = diag_kind;
     bqs_app_buf_clear(&f->reply_payload);
+    f->reply_payload_view = NULL;
+    f->reply_payload_view_len = 0;
     if (payload && payload_len > 0) {
-        bqs_app_buf_set(&f->reply_payload, payload, payload_len);
+        if (reply_kind == BQS_APP_REPLY_BYTES) {
+            /* Zero-copy view: caller's slice stays live during synchronous coroutine resume. */
+            f->reply_payload_view = payload;
+            f->reply_payload_view_len = payload_len;
+        } else {
+            bqs_app_buf_set(&f->reply_payload, payload, payload_len);
+        }
     }
     vm->op = BQS_APP_OP_RESUME;
     bqs_app_switch_to_worker(vm);
@@ -4774,8 +5105,12 @@ BQS_EXPORT int32_t bqs_app_req_meta(
     if (out_member_id) *out_member_id = f->req_member_id;
     if (out_receiver) *out_receiver = f->req_receiver;
     if (out_argc) *out_argc = f->req_argc;
-    if (out_name_len) *out_name_len = f->req_name.len;
-    if (out_payload_len) *out_payload_len = f->req_payload.len;
+    if (out_name_len) {
+        *out_name_len = f->req_name_view ? f->req_name_view_len : f->req_name.len;
+    }
+    if (out_payload_len) {
+        *out_payload_len = f->req_payload_view ? f->req_payload_view_len : f->req_payload.len;
+    }
     return 1;
 }
 
@@ -4790,13 +5125,29 @@ BQS_EXPORT uint64_t bqs_app_req_arg(uint64_t handle, uint32_t idx) {
 BQS_EXPORT size_t bqs_app_req_copy_name(uint64_t handle, uint8_t *dst, size_t cap) {
     BqsAppVm *vm = bqs_app_slot_get(handle);
     if (!vm || !vm->active_frame) return 0;
-    return bqs_app_copy_buf(&vm->active_frame->req_name, dst, cap);
+    BqsAppDispatchFrame *f = vm->active_frame;
+    if (f->req_name_view) {
+        size_t n = f->req_name_view_len < cap ? f->req_name_view_len : cap;
+        if (n > 0 && dst) {
+            memcpy(dst, f->req_name_view, n);
+        }
+        return n;
+    }
+    return bqs_app_copy_buf(&f->req_name, dst, cap);
 }
 
 BQS_EXPORT size_t bqs_app_req_copy_payload(uint64_t handle, uint8_t *dst, size_t cap) {
     BqsAppVm *vm = bqs_app_slot_get(handle);
     if (!vm || !vm->active_frame) return 0;
-    return bqs_app_copy_buf(&vm->active_frame->req_payload, dst, cap);
+    BqsAppDispatchFrame *f = vm->active_frame;
+    if (f->req_payload_view) {
+        size_t n = f->req_payload_view_len < cap ? f->req_payload_view_len : cap;
+        if (n > 0 && dst) {
+            memcpy(dst, f->req_payload_view, n);
+        }
+        return n;
+    }
+    return bqs_app_copy_buf(&f->req_payload, dst, cap);
 }
 
 BQS_EXPORT int32_t bqs_app_diag_meta(

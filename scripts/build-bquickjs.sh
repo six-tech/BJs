@@ -23,6 +23,12 @@ SOURCES=(
 if [ -f "bquickjs/c/bquickjs_tier2.c" ]; then
   SOURCES+=("bquickjs/c/bquickjs_tier2.c")
 fi
+if [ -f "bquickjs/c/bquickjs_rx.c" ]; then
+  SOURCES+=("bquickjs/c/bquickjs_rx.c")
+fi
+if [ -f "bquickjs/c/bquickjs_ops.c" ]; then
+  SOURCES+=("bquickjs/c/bquickjs_ops.c")
+fi
 SOURCES+=(
   "bquickjs/c/vendor/quickjs.c"
   "bquickjs/c/vendor/dtoa.c"
@@ -30,7 +36,7 @@ SOURCES+=(
   "bquickjs/c/vendor/libunicode.c"
 )
 
-CFLAGS=(-O3 -fPIC -D_GNU_SOURCE -Ibquickjs/c -Ibquickjs/c/vendor)
+CFLAGS=(-O3 -DNDEBUG -fno-math-errno -fPIC -D_GNU_SOURCE -Ibquickjs/c -Ibquickjs/c/vendor)
 OBJS=()
 for src in "${SOURCES[@]}"; do
   base="$(basename "${src}" .c)"

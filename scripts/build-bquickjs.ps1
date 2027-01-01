@@ -34,6 +34,12 @@ try {
     if (Test-Path "bquickjs/c/bquickjs_tier2.c") {
         $Sources += "bquickjs/c/bquickjs_tier2.c"
     }
+    if (Test-Path "bquickjs/c/bquickjs_rx.c") {
+        $Sources += "bquickjs/c/bquickjs_rx.c"
+    }
+    if (Test-Path "bquickjs/c/bquickjs_ops.c") {
+        $Sources += "bquickjs/c/bquickjs_ops.c"
+    }
     $Sources += @(
         "bquickjs/c/vendor/quickjs.c",
         "bquickjs/c/vendor/dtoa.c",
@@ -50,7 +56,7 @@ try {
         foreach ($Src in $Sources) {
             $Base = [IO.Path]::GetFileNameWithoutExtension($Src)
             $Obj = "$ObjDir/$Base.dll.obj"
-            & $Clang -O3 -DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS -DBQS_BUILD_DLL -Ibquickjs/c -Ibquickjs/c/vendor -c $Src -o $Obj
+            & $Clang -O3 -DNDEBUG -fno-math-errno -DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS -DBQS_BUILD_DLL -Ibquickjs/c -Ibquickjs/c/vendor -c $Src -o $Obj
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $DllObjs += $Obj
         }
@@ -61,7 +67,7 @@ try {
         foreach ($Src in $Sources) {
             $Base = [IO.Path]::GetFileNameWithoutExtension($Src)
             $Obj = "$ObjDir/$Base.static.obj"
-            & $Clang -O3 -fms-runtime-lib=dll -DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS -Ibquickjs/c -Ibquickjs/c/vendor -c $Src -o $Obj
+            & $Clang -O3 -DNDEBUG -fno-math-errno -fms-runtime-lib=dll -DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS -Ibquickjs/c -Ibquickjs/c/vendor -c $Src -o $Obj
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $StaticObjs += $Obj
         }

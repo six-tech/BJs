@@ -830,3 +830,147 @@ test "tier2 compile_bytecode supports static ES imports across all strip modes" 
         bjs.JsAppHost.free_val(vm, sub_ns)
     }
 }
+
+test "tier2_callable_class_inherits_function_proto" {
+    provide { bquickjs.QuickJsApp } {
+        let vm = bjs.JsAppHost.create_app(bjs.AppVmConfig {})?
+        defer bjs.JsAppHost.destroy_app(move vm)
+
+        let cid = bjs.JsAppHost.register_class(vm, bjs.NativeClassDesc {
+            name: "CallableBox"
+            callable: true
+            constructible: false
+            install_global: false
+            members: []
+        })?
+        let obj = bjs.JsAppHost.new_native_object(vm, cid, bjs.HostObjectId.new(77))?
+        let g = bjs.JsAppHost.eval_script(vm, "g.js", "globalThis") { req => app_no_dispatch(req) }?
+        bjs.JsAppHost.set_prop(vm, g, "__cb", obj)?
+        bjs.JsAppHost.free_val(vm, g)
+        bjs.JsAppHost.free_val(vm, obj)
+
+        let res = bjs.JsAppHost.eval_script(
+            vm,
+            "check_callable.js",
+            "JSON.stringify({ t: typeof __cb, fn: (__cb instanceof Function), bind: typeof __cb.bind, v: __cb(21) })"
+        ) { req =>
+            if req.kind == .Call && req.host_id.raw == 77 {
+                let x = bjs.JsAppHost.as_i32(vm, req.args[0]) ?? 0
+                return .Value(bjs.JsAppHost.new_i32(vm, x * 2))
+            }
+            app_no_dispatch(req)
+        }?
+        assert bjs.JsAppHost.as_str(vm, res)? is .Some("{\"t\":\"function\",\"fn\":true,\"bind\":\"function\",\"v\":42}")
+        bjs.JsAppHost.free_val(vm, res)
+    }
+}
+
+test "tier2_native_rx_solid19_diamond_gc_and_resource" {
+    provide { bquickjs.QuickJsApp } {
+        let vm = bjs.JsAppHost.create_app(bjs.AppVmConfig {})?
+        defer bjs.JsAppHost.destroy_app(move vm)
+
+        let script = r##"
+(() => {
+  const rx = globalThis.__bjs_rx;
+  const log = [];
+  let effectRuns = 0;
+  let cleanups = 0;
+  let isFnSig = false;
+  let isFnMemo = false;
+  let isFnSetter = false;
+  let detachedOk = false;
+
+  const dispose = rx.createRoot((d) => {
+    const a = rx.signal(1);
+    const [p, setP] = rx.createSignal(10);
+    const b = rx.computed(() => a() * 2);
+    const c = rx.computed(() => a() * 3);
+    const sum = rx.computed(() => b() + c());
+
+    isFnSig = typeof a === "function" && (a instanceof Function);
+    isFnMemo = typeof sum === "function" && (sum instanceof Function);
+    isFnSetter = typeof setP === "function" && (setP instanceof Function);
+
+    rx.effect(() => {
+      effectRuns++;
+      log.push("user:" + sum());
+      rx.onCleanup(() => { cleanups++; });
+    });
+    rx.renderEffect(() => {
+      log.push("render:" + sum());
+    });
+
+    const detachedSet = a.set;
+    detachedSet(4);
+    detachedOk = a() === 4;
+
+    setP((prev) => prev + 5);
+    if (p() !== 15) throw new Error("setter failed");
+
+    rx.batch(() => {
+      a.set(10);
+      a.update((v) => v + 2);
+    });
+    return d;
+  });
+  dispose();
+
+  // Allocate 2000 transient signals and verify GC finalizer reclaims them (0 leaks).
+  for (let i = 0; i < 2000; i++) {
+    const s = rx.signal({ i });
+    s();
+  }
+  return JSON.stringify({ isFnSig, isFnMemo, isFnSetter, detachedOk, effectRuns, cleanups, log });
+})()
+"##
+        let res = bjs.JsAppHost.eval_script(vm, "rx.js", script) { req => app_no_dispatch(req) }?
+        let json = bjs.JsAppHost.as_str(vm, res)? ?? ""
+        bjs.JsAppHost.free_val(vm, res)
+        assert json.contains("\"isFnSig\":true")
+        assert json.contains("\"isFnMemo\":true")
+        assert json.contains("\"isFnSetter\":true")
+        assert json.contains("\"detachedOk\":true")
+        assert json.contains("\"effectRuns\":3")
+        assert json.contains("\"cleanups\":3")
+        // Verify renderEffect runs BEFORE userEffect on updates (5 -> 20 -> 60).
+        assert json.contains("\"render:20\",\"user:20\",\"render:60\",\"user:60\"")
+
+        bjs.JsAppHost.run_gc(vm)
+        let stats_v = bjs.JsAppHost.eval_script(vm, "rx_stats.js", "globalThis.__bjs_rx.stats().live") { req => app_no_dispatch(req) }?
+        let live_after_gc = bjs.JsAppHost.as_i32(vm, stats_v) ?? -1
+        bjs.JsAppHost.free_val(vm, stats_v)
+        assert live_after_gc == 0
+    }
+}
+
+test "tier2_native_ops_zero_json_flush" {
+    provide { bquickjs.QuickJsApp } {
+        let vm = bjs.JsAppHost.create_app(bjs.AppVmConfig {})?
+        defer bjs.JsAppHost.destroy_app(move vm)
+
+        let received_len: u64 = 0u64
+        let received_count: u32 = 0u32
+        let res = bjs.JsAppHost.eval_script(
+            vm,
+            "ops.js",
+            "const o = globalThis.__bjs_ops; o.create(2, 'view'); o.setClass(2, 'flex p-2'); o.setStyle(2, { gap: 10, opacity: 0.5 }); o.setProp(2, 'testID', 'hero'); o.flush(); o.count();"
+        ) { req =>
+            if req.kind == .PackedOp {
+                received_len = req.payload.len()
+                if req.payload.len() >= 4 {
+                    received_count = req.payload[0].to_u32()
+                        | (req.payload[1].to_u32() << 8)
+                        | (req.payload[2].to_u32() << 16)
+                        | (req.payload[3].to_u32() << 24)
+                }
+                return .Value(bjs.JsAppHost.new_undefined(vm))
+            }
+            app_no_dispatch(req)
+        }?
+        assert bjs.JsAppHost.as_i32(vm, res) is .Some(0)
+        bjs.JsAppHost.free_val(vm, res)
+        assert received_count == 4u32
+        assert received_len > 32u64
+    }
+}
